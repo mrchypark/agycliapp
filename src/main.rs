@@ -3,6 +3,7 @@ mod activity;
 mod data;
 mod delete;
 mod favorites;
+mod projects;
 mod session_list;
 use ely_core::{
     buttons::{Button, ButtonVariant},
@@ -13,8 +14,8 @@ use ely_core::{
     theme::{ControlSize, Mode, Theme},
 };
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, ScrollHandle, Window, WindowBounds, WindowOptions,
-    div, prelude::*, px, rgb, size,
+    App, Bounds, Context, Entity, FocusHandle, PathPromptOptions, ScrollHandle, Window,
+    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
@@ -31,9 +32,32 @@ struct DeleteCandidate {
     title: String,
     cli: PathBuf,
 }
+fn turn_previews(messages: &[(String, String)]) -> Vec<(usize, String)> {
+    messages
+        .iter()
+        .filter(|(role, _)| role != "작업")
+        .enumerate()
+        .filter(|(_, (role, _))| role == "사용자")
+        .map(|(index, (_, text))| {
+            (
+                index,
+                text.lines()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or("빈 메시지")
+                    .chars()
+                    .take(60)
+                    .collect(),
+            )
+        })
+        .collect()
+}
 struct Viewer {
     root: PathBuf,
     conversations: Vec<data::Conversation>,
+    registered_projects: Vec<PathBuf>,
+    projects_ready: bool,
+    projects_error: Option<String>,
+    collapsed_projects: HashSet<String>,
     favorites: HashSet<String>,
     favorites_ready: bool,
     favorites_only: bool,
@@ -76,13 +100,67 @@ struct Viewer {
     events: Option<Receiver<acp::Event>>,
     live_content: Vec<(String, String)>,
     live_scroll: ScrollHandle,
+    show_turns: bool,
     live_status: String,
     ready: bool,
     busy: bool,
+    refresh_after_first_turn: bool,
     permission: Option<(serde_json::Value, String, Vec<(String, String)>)>,
     resume_id: Option<String>,
 }
 impl Viewer {
+    fn add_project(&mut self, path: PathBuf) {
+        if !self.projects_ready || !path.is_absolute() || !path.is_dir() {
+            return;
+        }
+        if path.to_str().is_none() {
+            self.projects_error = Some("이름을 표시할 수 없는 폴더는 추가할 수 없습니다.".into());
+            return;
+        }
+        let mut next = match projects::load() {
+            Ok(items) => items,
+            Err(error) => {
+                self.projects_error = Some(format!("프로젝트를 불러오지 못했습니다: {error}"));
+                return;
+            }
+        };
+        if !next.contains(&path) {
+            next.push(path.clone());
+        }
+        match projects::save(&next) {
+            Ok(()) => {
+                self.registered_projects = next;
+                self.collapsed_projects
+                    .remove(&path.to_string_lossy().into_owned());
+                self.projects_error = None;
+            }
+            Err(error) => {
+                self.projects_error = Some(format!("프로젝트를 저장하지 못했습니다: {error}"))
+            }
+        }
+    }
+    fn unregister_project(&mut self, path: &std::path::Path) {
+        if !self.projects_ready {
+            return;
+        }
+        let mut next = match projects::load() {
+            Ok(items) => items,
+            Err(error) => {
+                self.projects_error = Some(format!("프로젝트를 불러오지 못했습니다: {error}"));
+                return;
+            }
+        };
+        next.retain(|item| item != path);
+        match projects::save(&next) {
+            Ok(()) => {
+                self.registered_projects = next;
+                self.projects_error = None;
+            }
+            Err(error) => {
+                self.projects_error = Some(format!("프로젝트를 저장하지 못했습니다: {error}"))
+            }
+        }
+    }
     fn toggle_favorite(&mut self, id: &str) {
         if !self.favorites_ready {
             return;
@@ -156,6 +234,9 @@ impl Viewer {
     }
     fn search(&mut self, query: String) {
         self.filter = query.trim().to_owned();
+        if !self.filter.is_empty() {
+            self.collapsed_projects.clear();
+        }
         match data::search_conversations(&self.root, &self.filter) {
             Ok(matches) => {
                 self.search_matches = matches;
@@ -179,6 +260,7 @@ impl Viewer {
         self.events = None;
         self.ready = false;
         self.busy = false;
+        self.refresh_after_first_turn = false;
         self.permission = None;
         self.live_content.clear();
         self.live_status = "작업 폴더를 선택하세요".into();
@@ -186,6 +268,14 @@ impl Viewer {
         self.tab = Tab::Live;
     }
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (registered_projects, projects_ready, projects_error) = match projects::load() {
+            Ok(items) => (items, true, None),
+            Err(error) => (
+                Vec::new(),
+                false,
+                Some(format!("프로젝트를 불러오지 못했습니다: {error}")),
+            ),
+        };
         let (favorites, favorites_ready, favorites_error) = match favorites::load() {
             Ok(items) => (items, true, None),
             Err(error) => (
@@ -197,6 +287,10 @@ impl Viewer {
         let mut v = Self {
             root: data::root(),
             conversations: vec![],
+            registered_projects,
+            projects_ready,
+            projects_error,
+            collapsed_projects: HashSet::new(),
             favorites,
             favorites_ready,
             favorites_only: false,
@@ -244,9 +338,11 @@ impl Viewer {
             events: None,
             live_content: vec![],
             live_scroll: ScrollHandle::new(),
+            show_turns: false,
             live_status: "새 대화를 시작하세요".into(),
             ready: false,
             busy: false,
+            refresh_after_first_turn: false,
             permission: None,
             resume_id: None,
         };
@@ -430,6 +526,10 @@ impl Viewer {
                     self.busy = false;
                     self.permission = None;
                     self.live_status = format!("완료: {reason}");
+                    if self.refresh_after_first_turn {
+                        self.refresh_after_first_turn = false;
+                        self.refresh();
+                    }
                 }
                 acp::Event::Closed => {
                     self.busy = false;
@@ -568,6 +668,8 @@ impl Render for Viewer {
         let close_session = entity.clone();
         let search_logs = entity.clone();
         let toggle_favorites_filter = entity.clone();
+        let toggle_turns = entity.clone();
+        let add_project = entity.clone();
         let filter = self.filter.to_lowercase();
         let log_filter = self.log_filter.to_lowercase();
         let operation_locked =
@@ -588,6 +690,14 @@ impl Render for Viewer {
                 projects.push((project, vec![(i, conversation)]));
             }
         }
+        if filter.is_empty() && !self.favorites_only {
+            for path in &self.registered_projects {
+                let project = path.to_string_lossy().into_owned();
+                if !projects.iter().any(|(name, _)| *name == project) {
+                    projects.push((project, Vec::new()));
+                }
+            }
+        }
         let no_results = projects.is_empty() && (!filter.is_empty() || self.favorites_only);
         let title = if self.tab == Tab::Live {
             if self.resume_id.is_some() {
@@ -606,6 +716,9 @@ impl Render for Viewer {
         } else {
             &self.content
         };
+        let displayed_messages: Vec<_> =
+            messages.iter().filter(|(role, _)| role != "작업").collect();
+        let turns = turn_previews(messages);
         let permission = self.permission.clone();
         let actions = if self.tab == Tab::Live {
             &self.live_activity
@@ -760,6 +873,67 @@ impl Render for Viewer {
                 div()
                     .px_4()
                     .pb_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(rgb(0x929a96))
+                    .child(div().child("프로젝트"))
+                    .child(
+                        Button::new("add-project", "+ 폴더 추가")
+                            .size(ControlSize::Sm)
+                            .variant(ButtonVariant::Ghost)
+                            .disabled(!self.projects_ready || operation_locked)
+                            .on_click(move |_, window, cx| {
+                                let chosen = cx.prompt_for_paths(PathPromptOptions {
+                                    files: false,
+                                    directories: true,
+                                    multiple: false,
+                                    prompt: Some("프로젝트 폴더 선택".into()),
+                                });
+                                let target = add_project.clone();
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        let result = chosen.await;
+                                        let _ = cx.update(|_, cx| {
+                                            target.update(cx, |v, cx| {
+                                                match result {
+                                                    Ok(Ok(Some(paths))) => {
+                                                        if let Some(path) = paths.into_iter().next()
+                                                        {
+                                                            v.add_project(path);
+                                                        }
+                                                    }
+                                                    Ok(Ok(None)) => {}
+                                                    _ => {
+                                                        v.projects_error = Some(
+                                                            "프로젝트 폴더를 선택하지 못했습니다."
+                                                                .into(),
+                                                        )
+                                                    }
+                                                }
+                                                cx.notify();
+                                            });
+                                        });
+                                    })
+                                    .detach();
+                            }),
+                    ),
+            )
+            .when_some(self.projects_error.clone(), |d, error| {
+                d.child(
+                    div()
+                        .px_3()
+                        .pb_2()
+                        .text_xs()
+                        .text_color(rgb(0xffa49a))
+                        .child(error),
+                )
+            })
+            .child(
+                div()
+                    .px_4()
+                    .pb_2()
                     .text_xs()
                     .text_color(rgb(0x929a96))
                     .child(self.list_source.clone()),
@@ -783,81 +957,178 @@ impl Render for Viewer {
                                 }),
                         )
                     })
-                    .children(projects.into_iter().map(|(project, sessions)| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .px_4()
-                                    .pt_3()
-                                    .pb_1()
-                                    .text_xs()
-                                    .text_color(rgb(0x929a96))
-                                    .child(project),
-                            )
-                            .children(sessions.into_iter().map(|(i, c)| {
-                                let entity = entity.clone();
-                                let favorite_entity = entity.clone();
-                                let id = c.id.clone();
-                                let favorited = self.favorites.contains(&c.id);
-                                div()
-                                    .mx_2()
-                                    .my_1()
-                                    .rounded_md()
-                                    .flex()
-                                    .items_center()
-                                    .when(
-                                        self.tab == Tab::Conversations && self.selected == i,
-                                        |d| d.bg(rgb(0x343d39)),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("session", i))
-                                            .flex_1()
-                                            .min_w_0()
-                                            .px_3()
-                                            .py_2()
-                                            .when(!operation_locked, |d| d.cursor_pointer())
-                                            .text_sm()
-                                            .child(c.title.clone())
-                                            .on_click(move |_, _, cx| {
-                                                entity.update(cx, |v, cx| {
-                                                    if !v.busy
-                                                        && v.delete_handle.is_none()
-                                                        && v.delete_verify.is_none()
-                                                    {
-                                                        v.tab = Tab::Conversations;
-                                                        v.selected = i;
-                                                        v.load();
+                    .children(projects.into_iter().enumerate().map(
+                        |(project_index, (project, sessions))| {
+                            let is_collapsed = self.collapsed_projects.contains(&project);
+                            let project_entity = entity.clone();
+                            let project_key = project.clone();
+                            let path = PathBuf::from(&project);
+                            let project_name = path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .filter(|name| !name.is_empty())
+                                .unwrap_or(&project)
+                                .to_owned();
+                            let new_for_project = entity.clone();
+                            let new_path = project.clone();
+                            let remove_entity = entity.clone();
+                            let remove_path = path.clone();
+                            let registered = self.registered_projects.contains(&path);
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .pt_2()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            Button::new(
+                                                ("project-toggle", project_index),
+                                                format!(
+                                                    "{} {}",
+                                                    if is_collapsed { "▸" } else { "▾" },
+                                                    project_name
+                                                ),
+                                            )
+                                            .size(ControlSize::Sm)
+                                            .variant(ButtonVariant::Ghost)
+                                            .on_click(
+                                                move |_, _, cx| {
+                                                    project_entity.update(cx, |v, cx| {
+                                                        if !v
+                                                            .collapsed_projects
+                                                            .remove(&project_key)
+                                                        {
+                                                            v.collapsed_projects
+                                                                .insert(project_key.clone());
+                                                        }
                                                         cx.notify();
-                                                    }
-                                                });
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new(
-                                            ("favorite", i),
-                                            if favorited {
-                                                "★ 해제"
-                                            } else {
-                                                "☆ 추가"
-                                            },
+                                                    });
+                                                },
+                                            ),
                                         )
-                                        .size(ControlSize::Sm)
-                                        .variant(ButtonVariant::Ghost)
-                                        .disabled(!self.favorites_ready)
-                                        .on_click(
-                                            move |_, _, cx| {
-                                                favorite_entity.update(cx, |v, cx| {
-                                                    v.toggle_favorite(&id);
-                                                    cx.notify();
-                                                });
-                                            },
-                                        ),
-                                    )
-                            }))
-                    })),
+                                        .when(path.is_absolute(), |d| {
+                                            d.child(
+                                                Button::new(
+                                                    ("project-new", project_index),
+                                                    "+ 대화",
+                                                )
+                                                .size(ControlSize::Sm)
+                                                .variant(ButtonVariant::Ghost)
+                                                .disabled(operation_locked)
+                                                .on_click(move |_, _, cx| {
+                                                    new_for_project.update(cx, |v, cx| {
+                                                        v.workspace.update(cx, |input, cx| {
+                                                            input.set_text(new_path.clone(), cx)
+                                                        });
+                                                        v.prepare_live(None);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            )
+                                        })
+                                        .when(registered, |d| {
+                                            d.child(
+                                                Button::new(
+                                                    ("project-unregister", project_index),
+                                                    "해제",
+                                                )
+                                                .size(ControlSize::Sm)
+                                                .variant(ButtonVariant::Ghost)
+                                                .disabled(!self.projects_ready)
+                                                .on_click(move |_, _, cx| {
+                                                    remove_entity.update(cx, |v, cx| {
+                                                        v.unregister_project(&remove_path);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .px_4()
+                                        .text_xs()
+                                        .text_color(rgb(0x929a96))
+                                        .child(project),
+                                )
+                                .when(!is_collapsed, |d| {
+                                    d.children(sessions.into_iter().map(|(i, c)| {
+                                        let entity = entity.clone();
+                                        let favorite_entity = entity.clone();
+                                        let id = c.id.clone();
+                                        let favorited = self.favorites.contains(&c.id);
+                                        div()
+                                            .mx_2()
+                                            .my_1()
+                                            .rounded_md()
+                                            .flex()
+                                            .items_center()
+                                            .when(
+                                                self.tab == Tab::Conversations
+                                                    && self.selected == i,
+                                                |d| d.bg(rgb(0x343d39)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("session", i))
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .px_3()
+                                                    .py_2()
+                                                    .when(!operation_locked, |d| d.cursor_pointer())
+                                                    .text_sm()
+                                                    .child(c.title.clone())
+                                                    .when(!c.modified.is_empty(), |d| {
+                                                        d.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(rgb(0x929a96))
+                                                                .child(
+                                                                    c.modified.replace('T', " "),
+                                                                ),
+                                                        )
+                                                    })
+                                                    .on_click(move |_, _, cx| {
+                                                        entity.update(cx, |v, cx| {
+                                                            if !v.busy
+                                                                && v.delete_handle.is_none()
+                                                                && v.delete_verify.is_none()
+                                                            {
+                                                                v.tab = Tab::Conversations;
+                                                                v.selected = i;
+                                                                v.load();
+                                                                cx.notify();
+                                                            }
+                                                        });
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new(
+                                                    ("favorite", i),
+                                                    if favorited {
+                                                        "★ 해제"
+                                                    } else {
+                                                        "☆ 추가"
+                                                    },
+                                                )
+                                                .size(ControlSize::Sm)
+                                                .variant(ButtonVariant::Ghost)
+                                                .disabled(!self.favorites_ready)
+                                                .on_click(move |_, _, cx| {
+                                                    favorite_entity.update(cx, |v, cx| {
+                                                        v.toggle_favorite(&id);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            )
+                                    }))
+                                })
+                        },
+                    )),
             )
             .child(
                 div().p_3().border_t_1().border_color(rgb(0x353a38)).child(
@@ -982,6 +1253,7 @@ impl Render for Viewer {
                                         v.live_status = "CLI 시작 중".into();
                                         match acp::start(path, v.resume_id.clone()) {
                                             Ok((tx, rx)) => {
+                                                v.refresh_after_first_turn = v.resume_id.is_none();
                                                 v.command = Some(tx);
                                                 v.events = Some(rx);
                                             }
@@ -1008,42 +1280,119 @@ impl Render for Viewer {
             })
             .child(
                 div()
-                    .id("chat-messages")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.live_scroll)
-                    .px_6()
-                    .py_3()
-                    .children(messages.iter().filter(|(role, _)| role != "작업").map(
-                        |(role, body)| {
+                    .flex()
+                    .child(
+                        div()
+                            .id("chat-messages")
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.live_scroll)
+                            .px_6()
+                            .py_3()
+                            .children(displayed_messages.iter().map(|(role, body)| {
+                                div()
+                                    .py_3()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x9faaa4))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(role.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_4()
+                                            .py_3()
+                                            .rounded_lg()
+                                            .bg(if role == "사용자" {
+                                                rgb(0x273630)
+                                            } else {
+                                                rgb(0x202524)
+                                            })
+                                            .text_sm()
+                                            .child(body.clone()),
+                                    )
+                            })),
+                    )
+                    .when(self.show_turns, |d| {
+                        d.child(
                             div()
-                                .py_3()
+                                .w(px(230.))
+                                .flex_none()
+                                .min_h_0()
+                                .border_l_1()
+                                .border_color(rgb(0x353a38))
                                 .flex()
                                 .flex_col()
+                                .p_3()
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(rgb(0x9faaa4))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(role.clone()),
+                                        .text_sm()
+                                        .child(format!("대화 턴 · {}개", turns.len())),
                                 )
                                 .child(
                                     div()
-                                        .px_4()
-                                        .py_3()
-                                        .rounded_lg()
-                                        .bg(if role == "사용자" {
-                                            rgb(0x273630)
-                                        } else {
-                                            rgb(0x202524)
+                                        .id("turn-list")
+                                        .flex_1()
+                                        .overflow_y_scroll()
+                                        .when(turns.is_empty(), |d| {
+                                            d.text_sm().child("이동할 사용자 메시지가 없습니다.")
                                         })
-                                        .text_sm()
-                                        .child(body.clone()),
+                                        .children(turns.iter().enumerate().map(
+                                            |(number, (index, text))| {
+                                                let target = entity.clone();
+                                                let index = *index;
+                                                Button::new(
+                                                    ("turn", index),
+                                                    format!("{}  {}", number + 1, text),
+                                                )
+                                                .size(ControlSize::Sm)
+                                                .variant(ButtonVariant::Ghost)
+                                                .full_width()
+                                                .on_click(move |_, _, cx| {
+                                                    target.update(cx, |v, cx| {
+                                                        v.live_scroll.scroll_to_top_of_item(index);
+                                                        cx.notify();
+                                                    });
+                                                })
+                                            },
+                                        )),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .px_2()
+                            .py_3()
+                            .border_l_1()
+                            .border_color(rgb(0x353a38))
+                            .child(
+                                Button::new(
+                                    "turns-toggle",
+                                    if self.show_turns {
+                                        "닫기"
+                                    } else {
+                                        "대화 탐색"
+                                    },
                                 )
-                        },
-                    )),
+                                .size(ControlSize::Sm)
+                                .on_click(move |_, _, cx| {
+                                    toggle_turns.update(cx, |v, cx| {
+                                        v.show_turns = !v.show_turns;
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
+                    ),
             )
             .when(self.tab == Tab::Live, |d| {
                 d.child(
@@ -1457,6 +1806,24 @@ impl Render for Viewer {
             })
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::turn_previews;
+
+    #[test]
+    fn turn_targets_follow_visible_messages_and_preserve_unicode() {
+        let messages = vec![
+            ("사용자".into(), "\n첫 번째 질문".into()),
+            ("작업".into(), "도구 기록".into()),
+            ("에이전트".into(), "응답".into()),
+            ("사용자".into(), "가".repeat(70)),
+        ];
+        let turns = turn_previews(&messages);
+        assert_eq!(turns[0], (0, "첫 번째 질문".into()));
+        assert_eq!(turns[1], (2, "가".repeat(60)));
+    }
+}
+
 fn main() {
     gpui_platform::application()
         .with_assets(ely_core::Assets)
