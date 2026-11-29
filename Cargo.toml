@@ -11,6 +11,7 @@ serde_json = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 dirs = "6"
 sysinfo = "0.37"
+url = "2"
 
 [profile.dev]
 debug = 0

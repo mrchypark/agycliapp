@@ -9,6 +9,7 @@ pub struct Conversation {
     pub id: String,
     pub title: String,
     pub modified: String,
+    pub workspace: Option<PathBuf>,
 }
 
 pub fn root() -> PathBuf {
@@ -19,14 +20,14 @@ pub fn root() -> PathBuf {
 
 pub fn conversations(root: &Path) -> Result<Vec<Conversation>, String> {
     let path = root.join("cache/conversation_metadata.json");
-    let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    let entries = json
-        .get("conversations")
-        .and_then(|v| v.as_object())
-        .ok_or("대화 목록 형식을 읽을 수 없습니다")?;
+    let json: serde_json::Value = fs::read(&path)
+        .ok()
+        .and_then(|data| serde_json::from_slice(&data).ok())
+        .unwrap_or_default();
+    let entries = json.get("conversations").and_then(|v| v.as_object());
     let mut items: Vec<_> = entries
-        .iter()
+        .into_iter()
+        .flat_map(|entries| entries.iter())
         .filter(|(_, v)| {
             !v.get("is_internal")
                 .and_then(|x| x.as_bool())
@@ -34,6 +35,7 @@ pub fn conversations(root: &Path) -> Result<Vec<Conversation>, String> {
         })
         .map(|(id, v)| Conversation {
             id: id.clone(),
+            workspace: None,
             title: v
                 .get("summary")
                 .and_then(|x| x.get("Title"))
@@ -48,6 +50,53 @@ pub fn conversations(root: &Path) -> Result<Vec<Conversation>, String> {
                 .to_owned(),
         })
         .collect();
+    let db = root.join("conversation_summaries.db");
+    match rusqlite::Connection::open_with_flags(
+        &db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(connection) => {
+            let mut stmt = connection.prepare("SELECT conversation_id, title, last_modified_time, workspace_uris FROM conversation_summaries").map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let uris: String = row.get(3)?;
+                    let workspace = serde_json::from_str::<Vec<String>>(&uris)
+                        .ok()
+                        .and_then(|v| {
+                            v.into_iter()
+                                .find_map(|s| url::Url::parse(&s).ok()?.to_file_path().ok())
+                        });
+                    Ok(Conversation {
+                        id: row.get(0)?,
+                        title: row.get::<_, String>(1)?,
+                        modified: row.get(2)?,
+                        workspace,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let mut item = row.map_err(|e| e.to_string())?;
+                if entries
+                    .and_then(|e| e.get(&item.id))
+                    .and_then(|v| v.get("is_internal"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                if item.title.is_empty() {
+                    item.title = "제목 없는 대화".into();
+                }
+                if let Some(existing) = items.iter_mut().find(|x| x.id == item.id) {
+                    *existing = item;
+                } else {
+                    items.push(item);
+                }
+            }
+        }
+        Err(e) if items.is_empty() => return Err(format!("{}: {e}", db.display())),
+        Err(_) => {}
+    }
     items.sort_by(|a, b| b.modified.cmp(&a.modified));
     Ok(items)
 }
@@ -174,8 +223,16 @@ mod tests {
         fs::create_dir_all(root.join("cache")).unwrap();
         fs::write(root.join("cache/conversation_metadata.json"), r#"{"conversations":{"abc":{"summary":{"Title":"Hello"},"last_modified_time":"2026-01-01"}}}"#).unwrap();
         let db = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+        db.execute_batch("CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT, last_modified_time TEXT, workspace_uris TEXT); INSERT INTO conversation_summaries VALUES ('new', 'Recent session', '2026-02-01', '[\"file:///tmp/test%20folder\"]');").unwrap();
         db.execute_batch("CREATE TABLE conversations_fts(conversation_id TEXT, chunk_index INTEGER, user_body TEXT, agent_body TEXT, user_step_byte_offsets BLOB, agent_step_byte_offsets BLOB); INSERT INTO conversations_fts VALUES ('abc', 1, 'second', '', CAST('[[3,0]]' AS BLOB), CAST('[]' AS BLOB)); INSERT INTO conversations_fts VALUES ('abc', 0, 'firstlast', 'reply', CAST('[[0,0],[2,5]]' AS BLOB), CAST('[[1,0]]' AS BLOB));").unwrap();
-        assert_eq!(conversations(&root).unwrap()[0].title, "Hello");
+        let entries = conversations(&root).unwrap();
+        assert_eq!(entries[0].title, "Recent session");
+        #[cfg(unix)]
+        assert_eq!(
+            entries[0].workspace.as_deref(),
+            Some(Path::new("/tmp/test folder"))
+        );
+        assert_eq!(entries[1].title, "Hello");
         assert_eq!(
             transcript(&root, "abc").unwrap(),
             vec![

@@ -8,11 +8,11 @@ use ely_core::{
     theme::{Mode, Theme},
 };
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, Window, WindowBounds, WindowOptions, div,
-    prelude::*, px, rgb, size,
+    App, Bounds, Context, Entity, FocusHandle, ScrollHandle, Window, WindowBounds, WindowOptions,
+    div, prelude::*, px, rgb, size,
 };
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -35,9 +35,10 @@ struct Viewer {
     filter: String,
     workspace: Entity<TextInput>,
     prompt: Entity<TextInput>,
-    command: Option<Sender<acp::Command>>,
+    command: Option<acp::Handle>,
     events: Option<Receiver<acp::Event>>,
     live_content: Vec<(String, String)>,
+    live_scroll: ScrollHandle,
     live_status: String,
     ready: bool,
     busy: bool,
@@ -82,6 +83,7 @@ impl Viewer {
             command: None,
             events: None,
             live_content: vec![],
+            live_scroll: ScrollHandle::new(),
             live_status: "새 대화를 시작하세요".into(),
             ready: false,
             busy: false,
@@ -111,6 +113,7 @@ impl Viewer {
     }
     fn poll(&mut self) -> bool {
         let mut changed = false;
+        let follow = self.live_scroll.max_offset().y + self.live_scroll.offset().y <= px(30.0);
         while let Some(event) = self.events.as_ref().and_then(|rx| rx.try_recv().ok()) {
             changed = true;
             match event {
@@ -162,6 +165,9 @@ impl Viewer {
                     self.live_status = format!("오류: {error}");
                 }
             }
+        }
+        if changed && follow {
+            self.live_scroll.scroll_to_bottom();
         }
         changed
     }
@@ -272,14 +278,15 @@ impl Render for Viewer {
                         .gap_3()
                         .border_b_1()
                         .border_color(rgb(0x343735))
-                        .child(Button::new("back", "기록").on_click(move |_, _, cx| {
-                            back.update(cx, |v, cx| {
-                                v.tab = Tab::Conversations;
-                                v.selected = 0;
-                                v.load();
-                                cx.notify();
-                            });
-                        }))
+                        .child(Button::new("back", "기록").disabled(self.busy).on_click(
+                            move |_, _, cx| {
+                                back.update(cx, |v, cx| {
+                                    v.tab = Tab::Conversations;
+                                    v.refresh();
+                                    cx.notify();
+                                });
+                            },
+                        ))
                         .child(div().text_lg().child(if self.resume_id.is_some() {
                             "대화 이어가기"
                         } else {
@@ -338,6 +345,7 @@ impl Render for Viewer {
                         .id("live-messages")
                         .flex_1()
                         .overflow_y_scroll()
+                        .track_scroll(&self.live_scroll)
                         .px_6()
                         .children(self.live_content.iter().map(|(role, body)| {
                             div()
@@ -424,6 +432,7 @@ impl Render for Viewer {
                                                 .is_ok()
                                             {
                                                 v.live_content.push(("사용자".into(), message));
+                                                v.live_scroll.scroll_to_bottom();
                                                 v.busy = true;
                                                 v.live_status = "실행 중".into();
                                                 v.prompt.update(cx, |p, cx| p.set_text("", cx));
@@ -469,7 +478,7 @@ impl Render for Viewer {
                         let e=entity.clone(); div().id(("row",i)).px_4().py_3().border_b_1().border_color(rgb(0x292c2b)).when(i == self.selected, |d| d.bg(rgb(0x303835))).cursor_pointer().on_click(move |_,_,cx| { e.update(cx, |v,cx| { v.selected=i; v.load(); cx.notify(); }); }).child(title)
                     }))))
                 .child(div().flex_1().min_w_0().flex().flex_col()
-                    .child(div().px_6().py_4().border_b_1().border_color(rgb(0x343735)).flex().items_center().justify_between().child(div().text_lg().child(heading)).when(self.tab == Tab::Conversations && self.conversations.get(self.selected).is_some(), |d| d.child(Button::new("resume", "이어서 대화").disabled(self.busy).on_click(move |_,_,cx| { resume.update(cx, |v,cx| { let id = v.conversations.get(v.selected).map(|x| x.id.clone()); v.prepare_live(id); cx.notify(); }); }))))
+                    .child(div().px_6().py_4().border_b_1().border_color(rgb(0x343735)).flex().items_center().justify_between().child(div().text_lg().child(heading)).when(self.tab == Tab::Conversations && self.conversations.get(self.selected).is_some(), |d| d.child(Button::new("resume", "이어서 대화").disabled(self.busy).on_click(move |_,_,cx| { resume.update(cx, |v,cx| { let item = v.conversations.get(v.selected).cloned(); let id = item.as_ref().map(|x| x.id.clone()); let path = item.and_then(|x| x.workspace).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(); v.workspace.update(cx, |input,cx| input.set_text(path,cx)); v.prepare_live(id); cx.notify(); }); }))))
                     .child(div().px_6().py_2().text_sm().text_color(rgb(0xaaaead)).child(match self.tab { Tab::Conversations => "검색 인덱스의 텍스트 · 전체 기록과 정확한 메시지 순서는 보장되지 않습니다", Tab::Logs => "최신 로그 200개 · 파일 끝부분 최대 128 KiB · 새로고침으로 갱신", Tab::Live => "" }))
                     .child(div().id("content").flex_1().overflow_y_scroll().px_6().pb_6().children(self.content.iter().map(|(role,body)| div().py_3().flex().flex_col().gap_2().child(Badge::new(role.clone())).child(div().text_sm().child(body.clone())))))
                     .when_some(self.error.clone(), |d,e| d.child(div().px_6().py_2().text_color(rgb(0xffa49a)).child(e))))).into_any_element()
@@ -480,6 +489,7 @@ fn main() {
         .with_assets(ely_core::Assets)
         .run(|cx: &mut App| {
             ely_core::init(cx).expect("Ely 초기화 실패");
+            cx.on_window_closed(|cx, _| cx.quit()).detach();
             Theme::set_mode(Mode::Dark, cx);
             let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
             cx.open_window(

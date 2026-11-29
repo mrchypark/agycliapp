@@ -3,9 +3,12 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::PathBuf,
     process::{Child, Command as Process, Stdio},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender},
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub enum Command {
@@ -32,6 +35,30 @@ pub enum Event {
     Error(String),
 }
 
+pub struct Handle {
+    commands: Sender<Command>,
+    child: Arc<Mutex<Child>>,
+    done: Receiver<()>,
+}
+
+impl Handle {
+    pub fn send(&self, command: Command) -> Result<(), mpsc::SendError<Command>> {
+        self.commands.send(command)
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Shutdown);
+        if self.done.recv_timeout(Duration::from_millis(500)).is_err() {
+            if let Ok(mut child) = self.child.lock() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
 fn spawn_cli() -> Result<Child, String> {
     fn run(path: &std::ffi::OsStr) -> std::io::Result<Child> {
         Process::new(path)
@@ -56,7 +83,7 @@ fn spawn_cli() -> Result<Child, String> {
 pub fn start(
     cwd: PathBuf,
     session_id: Option<String>,
-) -> Result<(Sender<Command>, Receiver<Event>), String> {
+) -> Result<(Handle, Receiver<Event>), String> {
     start_child(spawn_cli()?, cwd, session_id)
 }
 
@@ -64,11 +91,14 @@ fn start_child(
     mut child: Child,
     cwd: PathBuf,
     session_id: Option<String>,
-) -> Result<(Sender<Command>, Receiver<Event>), String> {
+) -> Result<(Handle, Receiver<Event>), String> {
     let mut input = child.stdin.take().ok_or("CLI 입력을 열 수 없습니다")?;
     let output = child.stdout.take().ok_or("CLI 출력을 열 수 없습니다")?;
     let (commands, command_rx) = mpsc::channel();
     let (events, event_rx) = mpsc::channel();
+    let (done_tx, done) = mpsc::channel();
+    let child = Arc::new(Mutex::new(child));
+    let worker_child = child.clone();
     let (incoming_tx, incoming) = mpsc::channel::<Result<Value, String>>();
     thread::spawn(move || {
         for line in BufReader::new(output).lines() {
@@ -99,10 +129,32 @@ fn start_child(
             let mut next_id = 3u64;
             let mut prompt_id: Option<u64> = None;
             let mut permission: Option<(Value, Vec<String>)> = None;
+            let startup_deadline = Instant::now() + Duration::from_secs(30);
+            let mut cancel_deadline: Option<Instant> = None;
             loop {
+                if !ready && Instant::now() >= startup_deadline {
+                    return Err("CLI 대화를 여는 데 시간이 초과되었습니다".into());
+                }
+                if cancel_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return Err("중지 응답이 없어 CLI 연결을 종료했습니다".into());
+                }
                 loop {
                     match command_rx.try_recv() {
                         Ok(Command::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
+                            if let Some((id, _)) = permission.take() {
+                                let _ = send(
+                                    &mut input,
+                                    json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}}),
+                                );
+                            }
+                            if prompt_id.is_some() {
+                                if let Some(id) = &session {
+                                    let _ = send(
+                                        &mut input,
+                                        json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}}),
+                                    );
+                                }
+                            }
                             return Ok(());
                         }
                         Err(mpsc::TryRecvError::Empty) => break,
@@ -141,6 +193,10 @@ fn start_child(
                                     &mut input,
                                     json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}}),
                                 )?;
+                                if prompt_id.is_some() {
+                                    cancel_deadline =
+                                        Some(Instant::now() + Duration::from_secs(10));
+                                }
                             }
                         }
                         Ok(Command::Prompt(_)) => {
@@ -268,6 +324,7 @@ fn start_child(
                     }
                     Some(id) if prompt_id == Some(id) => {
                         prompt_id = None;
+                        cancel_deadline = None;
                         permission = None;
                         let reason = message["result"]["stopReason"]
                             .as_str()
@@ -282,10 +339,20 @@ fn start_child(
         if let Err(e) = run() {
             let _ = events.send(Event::Error(e));
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        if let Ok(mut child) = worker_child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = done_tx.send(());
     });
-    Ok((commands, event_rx))
+    Ok((
+        Handle {
+            commands,
+            child,
+            done,
+        },
+        event_rx,
+    ))
 }
 
 #[cfg(all(test, unix))]
@@ -394,5 +461,25 @@ read -r line
             matches!(events.recv_timeout(Duration::from_secs(5)).unwrap(), Event::Finished(reason) if reason == "cancelled")
         );
         commands.send(Command::Shutdown).unwrap();
+    }
+
+    #[test]
+    fn dropping_handle_stops_the_child() {
+        let child = Process::new("/bin/sh")
+            .args(["-c", "exec sleep 60"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let (handle, _events) = start_child(child, PathBuf::from("/tmp"), None).unwrap();
+        drop(handle);
+        let alive = Process::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!alive.success());
     }
 }
