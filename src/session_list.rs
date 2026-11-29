@@ -73,7 +73,7 @@ fn perform(mut stdin: ChildStdin, stdout: ChildStdout, timeout: Duration) -> Res
     });
     send(
         &mut stdin,
-        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"antigravity-viewer","version":"0.1.0"}}}),
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"antigravity-viewer","version":env!("CARGO_PKG_VERSION")}}}),
     )?;
     let initialized = receive(&rx, 1, timeout)?;
     if initialized.get("error").is_some() {

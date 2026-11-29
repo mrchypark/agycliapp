@@ -170,7 +170,7 @@ fn start_child(
         let mut run = || -> Result<(), String> {
             send(
                 &mut input,
-                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"agycliapp","version":"0.1.0"}}}),
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"agycliapp","version":env!("CARGO_PKG_VERSION")}}}),
             )?;
             let mut session = session_id.clone();
             let mut ready = false;
