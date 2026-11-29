@@ -18,13 +18,17 @@ use std::time::Duration;
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Conversations,
-    Logs,
     Live,
 }
 struct Viewer {
     root: PathBuf,
     conversations: Vec<data::Conversation>,
     logs: Vec<PathBuf>,
+    show_logs: bool,
+    selected_log: Option<usize>,
+    log_content: String,
+    log_query: Entity<TextInput>,
+    log_filter: String,
     tab: Tab,
     selected: usize,
     content: Vec<(String, String)>,
@@ -64,14 +68,18 @@ impl Viewer {
             root: data::root(),
             conversations: vec![],
             logs: vec![],
+            show_logs: false,
+            selected_log: None,
+            log_content: String::new(),
+            log_query: cx.new(|cx| TextInput::new(window, cx).placeholder("로그 파일명 검색")),
+            log_filter: String::new(),
             tab: Tab::Conversations,
             selected: 0,
             content: vec![],
             status: String::new(),
             error: None,
             focus: cx.focus_handle(),
-            query: cx
-                .new(|cx| TextInput::new(window, cx).placeholder("제목 또는 로그 파일명 검색")),
+            query: cx.new(|cx| TextInput::new(window, cx).placeholder("세션 제목 검색")),
             filter: String::new(),
             workspace: cx
                 .new(|cx| TextInput::new(window, cx).placeholder("작업 폴더를 선택하세요")),
@@ -172,6 +180,7 @@ impl Viewer {
         changed
     }
     fn refresh(&mut self) {
+        let selected_id = self.conversations.get(self.selected).map(|c| c.id.clone());
         self.error = None;
         match data::conversations(&self.root) {
             Ok(v) => self.conversations = v,
@@ -189,14 +198,20 @@ impl Viewer {
                 }
             }
         }
+        self.selected_log = None;
+        self.log_content.clear();
         self.status = if data::cli_running() {
             "CLI 프로세스 감지됨"
         } else {
             "CLI 프로세스 감지 안 됨"
         }
         .into();
-        self.selected = 0;
-        self.load();
+        self.selected = selected_id
+            .and_then(|id| self.conversations.iter().position(|c| c.id == id))
+            .unwrap_or(0);
+        if self.tab == Tab::Conversations {
+            self.load();
+        }
     }
     fn load(&mut self) {
         let value = match self.tab {
@@ -204,10 +219,6 @@ impl Viewer {
                 .conversations
                 .get(self.selected)
                 .map(|v| data::transcript(&self.root, &v.id)),
-            Tab::Logs => self
-                .logs
-                .get(self.selected)
-                .map(|p| data::log_tail(p).map(|s| vec![("로그".into(), s)])),
             Tab::Live => None,
         };
         self.content = match value {
@@ -224,90 +235,234 @@ impl Viewer {
 impl Render for Viewer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
-        let rows: Vec<String> = match self.tab {
-            Tab::Conversations => self.conversations.iter().map(|x| x.title.clone()).collect(),
-            Tab::Logs => self
-                .logs
-                .iter()
-                .map(|p| {
-                    p.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .collect(),
-            Tab::Live => vec![],
-        };
-        let heading = match self.tab {
-            Tab::Conversations => self
-                .conversations
-                .get(self.selected)
-                .map(|x| x.title.clone()),
-            Tab::Logs => rows.get(self.selected).cloned(),
-            Tab::Live => Some("새 대화".into()),
-        }
-        .unwrap_or_else(|| "항목을 선택하세요".into());
-        let tab_convos = entity.clone();
-        let tab_logs = entity.clone();
-        let refresh = entity.clone();
         let search = entity.clone();
-        let live_tab = entity.clone();
-        let return_live = entity.clone();
+        let refresh = entity.clone();
+        let new_session = entity.clone();
+        let return_session = entity.clone();
         let resume = entity.clone();
+        let start = entity.clone();
+        let send = entity.clone();
+        let cancel = entity.clone();
+        let toggle_logs = entity.clone();
+        let search_logs = entity.clone();
         let filter = self.filter.to_lowercase();
-        if self.tab == Tab::Live {
-            let back = entity.clone();
-            let start = entity.clone();
-            let send = entity.clone();
-            let cancel = entity.clone();
-            let permission = self.permission.clone();
-            return FocusScope::new(&self.focus)
-                .root()
-                .size_full()
-                .flex()
-                .flex_col()
-                .bg(rgb(0x151718))
-                .text_color(rgb(0xecebe7))
-                .font_family("IBM Plex Sans")
-                .child(
-                    div()
-                        .h(px(66.))
-                        .px_5()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .border_b_1()
-                        .border_color(rgb(0x343735))
-                        .child(Button::new("back", "기록").disabled(self.busy).on_click(
-                            move |_, _, cx| {
-                                back.update(cx, |v, cx| {
-                                    v.tab = Tab::Conversations;
-                                    v.refresh();
+        let log_filter = self.log_filter.to_lowercase();
+        let title = if self.tab == Tab::Live {
+            if self.resume_id.is_some() {
+                "대화 이어가기".to_owned()
+            } else {
+                "새 대화".to_owned()
+            }
+        } else {
+            self.conversations
+                .get(self.selected)
+                .map(|x| x.title.clone())
+                .unwrap_or_else(|| "대화를 선택하세요".into())
+        };
+        let messages = if self.tab == Tab::Live {
+            &self.live_content
+        } else {
+            &self.content
+        };
+        let permission = self.permission.clone();
+        let actions: Vec<_> = self
+            .live_content
+            .iter()
+            .filter(|(role, _)| role == "작업")
+            .map(|(_, text)| text.clone())
+            .collect();
+
+        let sidebar = div()
+            .w(px(260.))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0x1a1d1d))
+            .border_r_1()
+            .border_color(rgb(0x353a38))
+            .child(
+                div()
+                    .px_4()
+                    .pt_5()
+                    .pb_3()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("세션"),
+                    )
+                    .child(
+                        Button::new("new-session", "+ 새 대화")
+                            .disabled(self.busy)
+                            .on_click(move |_, _, cx| {
+                                new_session.update(cx, |v, cx| {
+                                    v.prepare_live(None);
                                     cx.notify();
                                 });
-                            },
-                        ))
-                        .child(div().text_lg().child(if self.resume_id.is_some() {
-                            "대화 이어가기"
-                        } else {
-                            "새 로컬 대화"
-                        }))
-                        .child(Badge::new(self.live_status.clone()).tone(Tone::Neutral)),
-                )
-                .child(
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .pb_3()
+                    .flex()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.query)))
+                    .child(Button::new("search", "검색").on_click(move |_, _, cx| {
+                        search.update(cx, |v, cx| {
+                            v.filter = v.query.read(cx).text().to_owned();
+                            cx.notify();
+                        });
+                    })),
+            )
+            .when(self.command.is_some() && self.tab != Tab::Live, |d| {
+                d.child(div().px_3().pb_3().child(
+                    Button::new("return-live", "열린 대화로 돌아가기").on_click(move |_, _, cx| {
+                        return_session.update(cx, |v, cx| {
+                            v.tab = Tab::Live;
+                            cx.notify();
+                        });
+                    }),
+                ))
+            })
+            .child(
+                div()
+                    .px_4()
+                    .pb_2()
+                    .text_xs()
+                    .text_color(rgb(0x929a96))
+                    .child("대화 기록"),
+            )
+            .child(
+                div()
+                    .id("session-list")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .children(
+                        self.conversations
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| c.title.to_lowercase().contains(&filter))
+                            .map(|(i, c)| {
+                                let entity = entity.clone();
+                                div()
+                                    .id(("session", i))
+                                    .mx_2()
+                                    .my_1()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .when(
+                                        self.tab == Tab::Conversations && self.selected == i,
+                                        |d| d.bg(rgb(0x343d39)),
+                                    )
+                                    .when(!self.busy, |d| d.cursor_pointer())
+                                    .text_sm()
+                                    .child(c.title.clone())
+                                    .on_click(move |_, _, cx| {
+                                        entity.update(cx, |v, cx| {
+                                            if !v.busy {
+                                                v.tab = Tab::Conversations;
+                                                v.selected = i;
+                                                v.load();
+                                                cx.notify();
+                                            }
+                                        });
+                                    })
+                            }),
+                    ),
+            )
+            .child(
+                div().p_3().border_t_1().border_color(rgb(0x353a38)).child(
+                    Button::new("refresh", "목록 새로고침")
+                        .disabled(self.busy)
+                        .on_click(move |_, _, cx| {
+                            refresh.update(cx, |v, cx| {
+                                v.refresh();
+                                cx.notify();
+                            });
+                        }),
+                ),
+            );
+
+        let chat = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0x121514))
+            .child(
+                div()
+                    .h(px(68.))
+                    .flex_none()
+                    .px_6()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(rgb(0x353a38))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_xs().text_color(rgb(0x929a96)).child("대화"))
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(title),
+                            ),
+                    )
+                    .when(
+                        self.tab == Tab::Conversations
+                            && self.conversations.get(self.selected).is_some(),
+                        |d| {
+                            d.child(
+                                Button::new("resume", "이어서 대화")
+                                    .disabled(self.busy)
+                                    .on_click(move |_, _, cx| {
+                                        resume.update(cx, |v, cx| {
+                                            let item = v.conversations.get(v.selected).cloned();
+                                            let id = item.as_ref().map(|c| c.id.clone());
+                                            let path = item
+                                                .and_then(|c| c.workspace)
+                                                .map(|p| p.to_string_lossy().into_owned())
+                                                .unwrap_or_default();
+                                            v.workspace
+                                                .update(cx, |input, cx| input.set_text(path, cx));
+                                            v.prepare_live(id);
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                        },
+                    ),
+            )
+            .when(self.tab == Tab::Live, |d| {
+                d.child(
                     div()
                         .px_5()
                         .py_3()
                         .flex()
                         .gap_2()
                         .items_center()
+                        .border_b_1()
+                        .border_color(rgb(0x292f2c))
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .child(PathInput::new("workspace", &self.workspace).directories()),
                         )
                         .child(
-                            Button::new("new", "대화 열기")
+                            Button::new("open", "대화 열기")
                                 .disabled(self.busy)
                                 .on_click(move |_, _, cx| {
                                     start.update(cx, |v, cx| {
@@ -340,82 +495,67 @@ impl Render for Viewer {
                                 }),
                         ),
                 )
-                .child(
+            })
+            .when(self.tab == Tab::Conversations, |d| {
+                d.child(
                     div()
-                        .id("live-messages")
-                        .flex_1()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.live_scroll)
                         .px_6()
-                        .children(self.live_content.iter().map(|(role, body)| {
+                        .py_2()
+                        .text_xs()
+                        .text_color(rgb(0x929a96))
+                        .child("검색 인덱스에서 불러온 내용입니다. 일부 내용이 없을 수 있습니다."),
+                )
+            })
+            .child(
+                div()
+                    .id("chat-messages")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.live_scroll)
+                    .px_6()
+                    .py_3()
+                    .children(messages.iter().filter(|(role, _)| role != "작업").map(
+                        |(role, body)| {
                             div()
                                 .py_3()
                                 .flex()
                                 .flex_col()
                                 .gap_2()
-                                .child(Badge::new(role.clone()))
-                                .child(div().child(body.clone()))
-                        })),
-                )
-                .when_some(permission, |d, (request_id, title, options)| {
-                    d.child(
-                        div()
-                            .px_5()
-                            .py_3()
-                            .border_t_1()
-                            .border_color(rgb(0x46423a))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("permission-detail")
-                                    .max_h(px(200.))
-                                    .overflow_y_scroll()
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .children(options.into_iter().enumerate().map(
-                                        |(i, (option_id, label))| {
-                                            let entity = entity.clone();
-                                            let request_id = request_id.clone();
-                                            Button::new(("permission", i), label).on_click(
-                                                move |_, _, cx| {
-                                                    entity.update(cx, |v, cx| {
-                                                        if let Some(tx) = &v.command {
-                                                            if tx
-                                                                .send(acp::Command::Permission {
-                                                                    request_id: request_id.clone(),
-                                                                    option_id: option_id.clone(),
-                                                                })
-                                                                .is_ok()
-                                                            {
-                                                                v.permission = None;
-                                                                v.live_status = "실행 중".into();
-                                                            }
-                                                        }
-                                                        cx.notify();
-                                                    });
-                                                },
-                                            )
-                                        },
-                                    )),
-                            ),
-                    )
-                })
-                .child(
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0x9faaa4))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(role.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .px_4()
+                                        .py_3()
+                                        .rounded_lg()
+                                        .bg(if role == "사용자" {
+                                            rgb(0x273630)
+                                        } else {
+                                            rgb(0x202524)
+                                        })
+                                        .text_sm()
+                                        .child(body.clone()),
+                                )
+                        },
+                    )),
+            )
+            .when(self.tab == Tab::Live, |d| {
+                d.child(
                     div()
                         .px_5()
                         .py_4()
                         .border_t_1()
-                        .border_color(rgb(0x343735))
+                        .border_color(rgb(0x353a38))
                         .flex()
                         .gap_2()
                         .items_end()
-                        .child(div().flex_1().child(Input::new(&self.prompt)))
+                        .child(div().flex_1().min_w_0().child(Input::new(&self.prompt)))
                         .child(
                             Button::new("send", "전송")
                                 .primary()
@@ -458,30 +598,277 @@ impl Render for Viewer {
                             },
                         )),
                 )
-                .into_any_element();
-        }
-        FocusScope::new(&self.focus).root().size_full().flex().flex_col().bg(rgb(0x151718)).text_color(rgb(0xecebe7)).font_family("IBM Plex Sans")
-            .child(div().h(px(66.)).px_5().flex().items_center().justify_between().border_b_1().border_color(rgb(0x343735))
-                .child(div().flex().items_center().gap_3().child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD).child("Antigravity Viewer"))
-                    .child(Badge::new(self.status.clone()).tone(Tone::Neutral).dot()))
-                .child(Button::new("refresh", "새로고침").on_click(move |_,_,cx| { refresh.update(cx, |v,cx| { v.refresh(); cx.notify(); }); })))
-            .child(div().flex().flex_1().min_h_0()
-                .child(div().w(px(300.)).flex_none().flex().flex_col().border_r_1().border_color(rgb(0x343735))
-                    .child(div().p_3().flex().gap_2()
-                        .child(Button::new("conversations", "대화").on_click(move |_,_,cx| { tab_convos.update(cx, |v,cx| { v.tab=Tab::Conversations; v.selected=0; v.load(); cx.notify(); }); }))
-                        .child(Button::new("logs", "로그").on_click(move |_,_,cx| { tab_logs.update(cx, |v,cx| { v.tab=Tab::Logs; v.selected=0; v.load(); cx.notify(); }); }))
-                        .child(Button::new("live", "새 대화").disabled(self.busy).on_click(move |_,_,cx| { live_tab.update(cx, |v,cx| { v.prepare_live(None); cx.notify(); }); })))
-                    .when(self.command.is_some(), |d| d.child(div().px_3().pb_2().child(Button::new("return-live", "열린 대화로 돌아가기").on_click(move |_,_,cx| { return_live.update(cx, |v,cx| { v.tab=Tab::Live; cx.notify(); }); }))))
-                    .child(div().px_3().pb_3().flex().gap_2().child(div().flex_1().min_w_0().child(Input::new(&self.query)))
-                        .child(Button::new("search", "검색").on_click(move |_,_,cx| { search.update(cx, |v,cx| { v.filter = v.query.read(cx).text().to_owned(); cx.notify(); }); })))
-                    .child(div().id("list").flex_1().overflow_y_scroll().children(rows.into_iter().enumerate().filter(move |(_,title)| title.to_lowercase().contains(&filter)).map(|(i, title)| {
-                        let e=entity.clone(); div().id(("row",i)).px_4().py_3().border_b_1().border_color(rgb(0x292c2b)).when(i == self.selected, |d| d.bg(rgb(0x303835))).cursor_pointer().on_click(move |_,_,cx| { e.update(cx, |v,cx| { v.selected=i; v.load(); cx.notify(); }); }).child(title)
-                    }))))
-                .child(div().flex_1().min_w_0().flex().flex_col()
-                    .child(div().px_6().py_4().border_b_1().border_color(rgb(0x343735)).flex().items_center().justify_between().child(div().text_lg().child(heading)).when(self.tab == Tab::Conversations && self.conversations.get(self.selected).is_some(), |d| d.child(Button::new("resume", "이어서 대화").disabled(self.busy).on_click(move |_,_,cx| { resume.update(cx, |v,cx| { let item = v.conversations.get(v.selected).cloned(); let id = item.as_ref().map(|x| x.id.clone()); let path = item.and_then(|x| x.workspace).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(); v.workspace.update(cx, |input,cx| input.set_text(path,cx)); v.prepare_live(id); cx.notify(); }); }))))
-                    .child(div().px_6().py_2().text_sm().text_color(rgb(0xaaaead)).child(match self.tab { Tab::Conversations => "검색 인덱스의 텍스트 · 전체 기록과 정확한 메시지 순서는 보장되지 않습니다", Tab::Logs => "최신 로그 200개 · 파일 끝부분 최대 128 KiB · 새로고침으로 갱신", Tab::Live => "" }))
-                    .child(div().id("content").flex_1().overflow_y_scroll().px_6().pb_6().children(self.content.iter().map(|(role,body)| div().py_3().flex().flex_col().gap_2().child(Badge::new(role.clone())).child(div().text_sm().child(body.clone())))))
-                    .when_some(self.error.clone(), |d,e| d.child(div().px_6().py_2().text_color(rgb(0xffa49a)).child(e))))).into_any_element()
+            });
+
+        let status = div()
+            .w(px(300.))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0x1a1d1d))
+            .border_l_1()
+            .border_color(rgb(0x353a38))
+            .child(
+                div()
+                    .h(px(68.))
+                    .px_4()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(rgb(0x353a38))
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("상태"),
+                    )
+                    .child(
+                        Button::new("toggle-logs", if self.show_logs { "상태" } else { "로그" })
+                            .on_click(move |_, _, cx| {
+                                toggle_logs.update(cx, |v, cx| {
+                                    v.show_logs = !v.show_logs;
+                                    cx.notify();
+                                });
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .px_4()
+                    .py_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .border_b_1()
+                    .border_color(rgb(0x353a38))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x929a96))
+                            .child("ANTIGRAVITY CLI"),
+                    )
+                    .child(
+                        Badge::new(if self.command.is_some() && self.ready {
+                            "CLI 연결됨".to_owned()
+                        } else {
+                            self.status.clone()
+                        })
+                        .tone(Tone::Neutral)
+                        .dot(),
+                    )
+                    .child(div().text_xs().text_color(rgb(0x929a96)).child("현재 대화"))
+                    .child(div().text_sm().child(self.live_status.clone())),
+            )
+            .when_some(self.error.clone(), |d, e| {
+                d.child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .text_sm()
+                        .text_color(rgb(0xffa49a))
+                        .child(e),
+                )
+            })
+            .when_some(permission, |d, (request_id, title, options)| {
+                d.child(
+                    div()
+                        .px_4()
+                        .py_3()
+                        .flex_none()
+                        .border_b_1()
+                        .border_color(rgb(0x514737))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("권한 요청"),
+                        )
+                        .child(
+                            div()
+                                .id("permission-detail")
+                                .max_h(px(180.))
+                                .overflow_y_scroll()
+                                .text_sm()
+                                .child(title),
+                        )
+                        .child(
+                            div().flex().flex_wrap().gap_2().children(
+                                options
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, (option_id, label))| {
+                                        let entity = entity.clone();
+                                        let request_id = request_id.clone();
+                                        Button::new(("permission", i), label).on_click(
+                                            move |_, _, cx| {
+                                                entity.update(cx, |v, cx| {
+                                                    if let Some(tx) = &v.command {
+                                                        if tx
+                                                            .send(acp::Command::Permission {
+                                                                request_id: request_id.clone(),
+                                                                option_id: option_id.clone(),
+                                                            })
+                                                            .is_ok()
+                                                        {
+                                                            v.permission = None;
+                                                            v.live_status = "실행 중".into();
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            },
+                                        )
+                                    }),
+                            ),
+                        ),
+                )
+            })
+            .when(!self.show_logs, |d| {
+                d.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .px_4()
+                        .py_4()
+                        .gap_2()
+                        .child(div().text_xs().text_color(rgb(0x929a96)).child("작업 내역"))
+                        .child(
+                            div()
+                                .id("activity-list")
+                                .flex_1()
+                                .overflow_y_scroll()
+                                .when(actions.is_empty(), |d| {
+                                    d.text_sm()
+                                        .text_color(rgb(0x929a96))
+                                        .child("표시할 작업이 없습니다.")
+                                })
+                                .children(actions.into_iter().map(|text| {
+                                    div()
+                                        .py_2()
+                                        .text_sm()
+                                        .border_b_1()
+                                        .border_color(rgb(0x303734))
+                                        .child(text)
+                                })),
+                        ),
+                )
+            })
+            .when(self.show_logs, |d| {
+                d.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .px_3()
+                        .py_3()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x929a96))
+                                .child("최근 로그 · 최대 200개"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().child(Input::new(&self.log_query)))
+                                .child(Button::new("search-logs", "검색").on_click(
+                                    move |_, _, cx| {
+                                        search_logs.update(cx, |v, cx| {
+                                            v.log_filter = v.log_query.read(cx).text().to_owned();
+                                            cx.notify();
+                                        });
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("log-list")
+                                .h(px(180.))
+                                .flex_none()
+                                .overflow_y_scroll()
+                                .children(
+                                    self.logs
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, p)| {
+                                            p.file_name()
+                                                .unwrap_or_default()
+                                                .to_string_lossy()
+                                                .to_lowercase()
+                                                .contains(&log_filter)
+                                        })
+                                        .map(|(i, p)| {
+                                            let entity = entity.clone();
+                                            let name = p
+                                                .file_name()
+                                                .unwrap_or_default()
+                                                .to_string_lossy()
+                                                .into_owned();
+                                            div()
+                                                .id(("log", i))
+                                                .px_2()
+                                                .py_2()
+                                                .rounded_md()
+                                                .text_xs()
+                                                .cursor_pointer()
+                                                .when(self.selected_log == Some(i), |d| {
+                                                    d.bg(rgb(0x343d39))
+                                                })
+                                                .child(name)
+                                                .on_click(move |_, _, cx| {
+                                                    entity.update(cx, |v, cx| {
+                                                        if let Some(path) = v.logs.get(i) {
+                                                            v.log_content = data::log_tail(path)
+                                                                .unwrap_or_else(|e| {
+                                                                    format!("읽기 오류: {e}")
+                                                                });
+                                                            v.selected_log = Some(i);
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                })
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x929a96))
+                                .child("파일 끝부분 · 최대 128 KiB"),
+                        )
+                        .child(
+                            div()
+                                .id("log-content")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .text_xs()
+                                .child(self.log_content.clone()),
+                        ),
+                )
+            });
+
+        FocusScope::new(&self.focus)
+            .root()
+            .size_full()
+            .flex()
+            .bg(rgb(0x121514))
+            .text_color(rgb(0xecebe7))
+            .font_family("IBM Plex Sans")
+            .child(sidebar)
+            .child(chat)
+            .child(status)
     }
 }
 fn main() {
@@ -495,6 +882,7 @@ fn main() {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(900.), px(600.))),
                     ..Default::default()
                 },
                 |window, cx| cx.new(|cx| Viewer::new(window, cx)),
