@@ -1,4 +1,5 @@
 mod acp;
+mod activity;
 mod data;
 mod delete;
 mod session_list;
@@ -53,6 +54,9 @@ struct Viewer {
     history_handle: Option<acp::Handle>,
     history_events: Option<Receiver<acp::Event>>,
     history_buffer: Vec<(String, String)>,
+    history_activity: Vec<activity::Activity>,
+    live_activity: Vec<activity::Activity>,
+    selected_activity: Option<usize>,
     history_source: String,
     status: String,
     error: Option<String>,
@@ -136,6 +140,8 @@ impl Viewer {
         self.history_events = None;
         self.history_handle.take();
         self.history_buffer.clear();
+        self.live_activity.clear();
+        self.selected_activity = None;
         if let Some(tx) = self.command.take() {
             let _ = tx.send(acp::Command::Shutdown);
         }
@@ -173,6 +179,9 @@ impl Viewer {
             history_handle: None,
             history_events: None,
             history_buffer: vec![],
+            history_activity: vec![],
+            live_activity: vec![],
+            selected_activity: None,
             history_source: String::new(),
             status: String::new(),
             error: None,
@@ -314,7 +323,7 @@ impl Viewer {
                         self.history_buffer.push((role.into(), text));
                     }
                 }
-                acp::Event::Tool(text) => self.history_buffer.push(("작업".into(), text)),
+                acp::Event::Tool(update) => activity::record(&mut self.history_activity, update),
                 acp::Event::Ready => {
                     self.content = std::mem::take(&mut self.history_buffer);
                     if self.content.is_empty() {
@@ -365,7 +374,7 @@ impl Viewer {
                         self.live_content.push(("에이전트".into(), text));
                     }
                 }
-                acp::Event::Tool(text) => self.live_content.push(("작업".into(), text)),
+                acp::Event::Tool(update) => activity::record(&mut self.live_activity, update),
                 acp::Event::Permission {
                     request_id,
                     title,
@@ -457,6 +466,8 @@ impl Viewer {
         self.history_events = None;
         self.history_handle.take();
         self.history_buffer.clear();
+        self.history_activity.clear();
+        self.selected_activity = None;
         let item = self.conversations.get(self.selected).cloned();
         if self.tab == Tab::Conversations {
             if let Some(item) = item {
@@ -521,6 +532,21 @@ impl Render for Viewer {
         let log_filter = self.log_filter.to_lowercase();
         let operation_locked =
             self.busy || self.delete_handle.is_some() || self.delete_verify.is_some();
+        let mut projects: Vec<(String, Vec<(usize, &data::Conversation)>)> = Vec::new();
+        for (i, conversation) in self.conversations.iter().enumerate().filter(|(_, c)| {
+            c.title.to_lowercase().contains(&filter) || self.search_matches.contains(&c.id)
+        }) {
+            let project = conversation
+                .workspace
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "프로젝트 폴더 없음".into());
+            if let Some((_, sessions)) = projects.iter_mut().find(|(name, _)| *name == project) {
+                sessions.push((i, conversation));
+            } else {
+                projects.push((project, vec![(i, conversation)]));
+            }
+        }
         let title = if self.tab == Tab::Live {
             if self.resume_id.is_some() {
                 "대화 이어가기".to_owned()
@@ -539,12 +565,12 @@ impl Render for Viewer {
             &self.content
         };
         let permission = self.permission.clone();
-        let actions: Vec<_> = self
-            .live_content
-            .iter()
-            .filter(|(role, _)| role == "작업")
-            .map(|(_, text)| text.clone())
-            .collect();
+        let actions = if self.tab == Tab::Live {
+            &self.live_activity
+        } else {
+            &self.history_activity
+        };
+        let selected_detail = self.selected_activity.and_then(|i| actions.get(i)).cloned();
 
         let sidebar = div()
             .w(px(260.))
@@ -574,6 +600,16 @@ impl Render for Viewer {
                             .disabled(operation_locked)
                             .on_click(move |_, _, cx| {
                                 new_session.update(cx, |v, cx| {
+                                    if v.tab == Tab::Conversations {
+                                        let path = v
+                                            .conversations
+                                            .get(v.selected)
+                                            .and_then(|c| c.workspace.as_ref())
+                                            .map(|p| p.to_string_lossy().into_owned())
+                                            .unwrap_or_default();
+                                        v.workspace
+                                            .update(cx, |input, cx| input.set_text(path, cx));
+                                    }
                                     v.prepare_live(None);
                                     cx.notify();
                                 });
@@ -642,6 +678,7 @@ impl Render for Viewer {
                     Button::new("return-live", "열린 대화로 돌아가기").on_click(move |_, _, cx| {
                         return_session.update(cx, |v, cx| {
                             v.tab = Tab::Live;
+                            v.selected_activity = None;
                             cx.notify();
                         });
                     }),
@@ -670,15 +707,20 @@ impl Render for Viewer {
                                 .child("검색 결과가 없습니다."),
                         )
                     })
-                    .children(
-                        self.conversations
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, c)| {
-                                c.title.to_lowercase().contains(&filter)
-                                    || self.search_matches.contains(&c.id)
-                            })
-                            .map(|(i, c)| {
+                    .children(projects.into_iter().map(|(project, sessions)| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .px_4()
+                                    .pt_3()
+                                    .pb_1()
+                                    .text_xs()
+                                    .text_color(rgb(0x929a96))
+                                    .child(project),
+                            )
+                            .children(sessions.into_iter().map(|(i, c)| {
                                 let entity = entity.clone();
                                 div()
                                     .id(("session", i))
@@ -707,8 +749,8 @@ impl Render for Viewer {
                                             }
                                         });
                                     })
-                            }),
-                    ),
+                            }))
+                    })),
             )
             .child(
                 div().p_3().border_t_1().border_color(rgb(0x353a38)).child(
@@ -828,6 +870,8 @@ impl Render for Viewer {
                                         v.ready = false;
                                         v.permission = None;
                                         v.live_content.clear();
+                                        v.live_activity.clear();
+                                        v.selected_activity = None;
                                         v.live_status = "CLI 시작 중".into();
                                         match acp::start(path, v.resume_id.clone()) {
                                             Ok((tx, rx)) => {
@@ -1102,16 +1146,72 @@ impl Render for Viewer {
                                         .text_color(rgb(0x929a96))
                                         .child("표시할 작업이 없습니다.")
                                 })
-                                .children(actions.into_iter().map(|text| {
+                                .children(actions.iter().enumerate().map(|(i, action)| {
+                                    let entity = entity.clone();
                                     div()
+                                        .id(("activity", i))
                                         .py_2()
                                         .text_sm()
+                                        .cursor_pointer()
                                         .border_b_1()
                                         .border_color(rgb(0x303734))
-                                        .child(text)
+                                        .when(self.selected_activity == Some(i), |d| {
+                                            d.bg(rgb(0x343d39))
+                                        })
+                                        .child(action.title.clone())
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x929a96))
+                                                .child(action.status_label().to_owned()),
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            entity.update(cx, |v, cx| {
+                                                v.selected_activity = Some(i);
+                                                cx.notify();
+                                            });
+                                        })
                                 })),
                         ),
                 )
+                .when_some(selected_detail, |d, action| {
+                    d.child(
+                        div()
+                            .h(px(220.))
+                            .flex_none()
+                            .px_4()
+                            .py_3()
+                            .border_t_1()
+                            .border_color(rgb(0x353a38))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x929a96))
+                                    .child("선택한 작업 상세 · CLI 제공 내용"),
+                            )
+                            .child(div().text_sm().child(format!(
+                                "{} · {}",
+                                action.title,
+                                action.status_label()
+                            )))
+                            .child(
+                                div()
+                                    .id("activity-detail")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .text_xs()
+                                    .child(if action.log.is_empty() {
+                                        "CLI가 제공한 상세 로그가 없습니다.".to_owned()
+                                    } else {
+                                        action.log
+                                    }),
+                            ),
+                    )
+                })
             })
             .when(self.show_logs, |d| {
                 d.child(

@@ -26,7 +26,7 @@ pub enum Event {
     Ready,
     UserText(String),
     Text(String),
-    Tool(String),
+    Tool(ToolUpdate),
     Permission {
         request_id: Value,
         title: String,
@@ -36,6 +36,52 @@ pub enum Event {
     Closed,
     CloseUnsupported,
     Error(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolUpdate {
+    pub id: Option<String>,
+    pub title: Option<String>,
+    pub status: Option<String>,
+    pub detail: String,
+}
+
+fn tool_update(update: &Value) -> Option<ToolUpdate> {
+    let id = update.get("toolCallId")?.as_str()?.to_owned();
+    let mut detail = String::new();
+    for key in ["kind", "locations", "rawInput", "rawOutput", "content"] {
+        if let Some(value) = update.get(key).filter(|v| !v.is_null()) {
+            let rendered = serde_json::to_string_pretty(value).unwrap_or_default();
+            detail.push_str(&format!("{key}:\n{rendered}\n"));
+        }
+    }
+    // Bound displayed tool output while keeping valid UTF-8.
+    if detail.chars().count() > 16_384 {
+        detail = detail.chars().take(16_384).collect::<String>() + "\n… 출력이 잘렸습니다.";
+    }
+    Some(ToolUpdate {
+        id: Some(id),
+        title: update["title"].as_str().map(str::to_owned),
+        status: update["status"].as_str().map(str::to_owned),
+        detail,
+    })
+}
+
+fn tool_content_chunk(update: &Value) -> Option<ToolUpdate> {
+    let id = update.get("toolCallId")?.as_str()?.to_owned();
+    let content = update.get("content").filter(|value| !value.is_null())?;
+    let rendered = serde_json::to_string_pretty(content).unwrap_or_default();
+    let mut detail = format!("content:\n{rendered}\n");
+    // Bound each streamed event. The UI applies a separate total-call bound.
+    if detail.chars().count() > 16_384 {
+        detail = detail.chars().take(16_384).collect::<String>() + "\n… 출력이 잘렸습니다.";
+    }
+    Some(ToolUpdate {
+        id: Some(id),
+        title: None,
+        status: None,
+        detail,
+    })
 }
 
 pub struct Handle {
@@ -250,11 +296,14 @@ fn start_child(
                                     }
                                 }
                                 "tool_call" | "tool_call_update" => {
-                                    let title = update["title"].as_str().unwrap_or("도구 작업");
-                                    let status = update["status"].as_str().unwrap_or("");
-                                    let _ = events.send(Event::Tool(
-                                        format!("{title} {status}").trim().to_owned(),
-                                    ));
+                                    if let Some(update) = tool_update(update) {
+                                        let _ = events.send(Event::Tool(update));
+                                    }
+                                }
+                                "tool_call_content_chunk" => {
+                                    if let Some(update) = tool_content_chunk(update) {
+                                        let _ = events.send(Event::Tool(update));
+                                    }
                                 }
                                 _ => {}
                             }
@@ -395,6 +444,83 @@ fn start_child(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_tool_lifecycle_updates_by_tool_call_id() {
+        let started = tool_update(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-1",
+            "title": "Read settings",
+            "status": "in_progress",
+            "rawInput": {"path": "settings.json"}
+        }))
+        .unwrap();
+        assert_eq!(started.id.as_deref(), Some("call-1"));
+        assert_eq!(started.title.as_deref(), Some("Read settings"));
+        assert_eq!(started.status.as_deref(), Some("in_progress"));
+        assert!(started.detail.contains("rawInput:"));
+        assert!(started.detail.contains("settings.json"));
+
+        let completed = tool_update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-1",
+            "status": "completed",
+            "rawOutput": {"bytes": 42},
+            "content": [{"type": "text", "text": "Read 42 bytes"}]
+        }))
+        .unwrap();
+        assert_eq!(completed.id, started.id);
+        assert_eq!(completed.title, None);
+        assert_eq!(completed.status.as_deref(), Some("completed"));
+        assert!(completed.detail.contains("rawOutput:"));
+        assert!(completed.detail.contains("content:"));
+    }
+
+    #[test]
+    fn parses_streamed_tool_content_without_a_title_or_status() {
+        let chunk = tool_content_chunk(&json!({
+            "sessionUpdate": "tool_call_content_chunk",
+            "toolCallId": "call-2",
+            "content": {
+                "type": "content",
+                "content": {"type": "text", "text": "partial result"}
+            }
+        }))
+        .unwrap();
+        assert_eq!(chunk.id.as_deref(), Some("call-2"));
+        assert_eq!(chunk.title, None);
+        assert_eq!(chunk.status, None);
+        assert!(chunk.detail.contains("partial result"));
+        assert!(tool_update(&json!({"sessionUpdate": "tool_call_update"})).is_none());
+        assert!(tool_content_chunk(&json!({"toolCallId": "call-2"})).is_none());
+    }
+
+    #[test]
+    fn bounds_large_tool_output_at_a_utf8_boundary() {
+        let update = tool_update(&json!({
+            "toolCallId": "call-3",
+            "rawOutput": "가".repeat(20_000)
+        }))
+        .unwrap();
+        assert!(update.detail.ends_with("… 출력이 잘렸습니다."));
+        assert!(update.detail.chars().count() <= 16_384 + "\n… 출력이 잘렸습니다.".chars().count());
+    }
+
+    #[test]
+    fn captures_tool_identity_status_and_details() {
+        let event = tool_update(
+            &json!({"toolCallId":"call-1","title":"Read file","status":"in_progress","rawInput":{"path":"sample.rs"},"content":[{"type":"content","content":{"type":"text","text":"sample output"}}]}),
+        )
+        .unwrap();
+        assert_eq!(event.id.as_deref(), Some("call-1"));
+        assert_eq!(event.title.as_deref(), Some("Read file"));
+        assert_eq!(event.status.as_deref(), Some("in_progress"));
+        assert!(event.detail.contains("sample.rs"));
+        assert!(event.detail.contains("sample output"));
+        let update = tool_update(&json!({"toolCallId":"call-1","status":"completed"})).unwrap();
+        assert!(update.title.is_none());
+        assert!(update.detail.is_empty());
+    }
 
     #[test]
     fn prompts_stream_and_waits_for_explicit_permission() {
