@@ -88,6 +88,25 @@ pub fn cli_running() -> bool {
     })
 }
 
+fn indexed_messages(role: &str, text: &str, offsets: &[u8]) -> Option<Vec<(i64, String, String)>> {
+    let points: Vec<(i64, usize)> = serde_json::from_slice(offsets).ok()?;
+    if points.is_empty() && !text.trim().is_empty() {
+        return None;
+    }
+    if points.first().is_some_and(|p| p.1 != 0) {
+        return None;
+    }
+    let mut messages = Vec::new();
+    for (i, &(step, start)) in points.iter().enumerate() {
+        let end = points.get(i + 1).map_or(text.len(), |p| p.1);
+        let slice = text.get(start..end)?.trim();
+        if !slice.is_empty() {
+            messages.push((step, role.to_owned(), slice.to_owned()));
+        }
+    }
+    Some(messages)
+}
+
 pub fn transcript(root: &Path, id: &str) -> Result<Vec<(String, String)>, String> {
     let db = root.join("conversation_summaries.db");
     let connection = rusqlite::Connection::open_with_flags(
@@ -95,21 +114,44 @@ pub fn transcript(root: &Path, id: &str) -> Result<Vec<(String, String)>, String
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| e.to_string())?;
-    let mut stmt = connection.prepare("SELECT user_body, agent_body FROM conversations_fts WHERE conversation_id = ?1 ORDER BY CAST(chunk_index AS INTEGER)").map_err(|e| e.to_string())?;
+    let mut stmt = connection.prepare("SELECT user_body, agent_body, user_step_byte_offsets, agent_step_byte_offsets FROM conversations_fts WHERE conversation_id = ?1 ORDER BY CAST(chunk_index AS INTEGER)").map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([id], |row| {
             Ok((
                 row.get::<_, Option<String>>(0)?,
                 row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<Vec<u8>>>(2)?,
+                row.get::<_, Option<Vec<u8>>>(3)?,
             ))
         })
         .map_err(|e| e.to_string())?;
     let mut result = Vec::new();
     for row in rows {
-        let (user, agent) = row.map_err(|e| e.to_string())?;
-        for (role, text) in [("사용자", user), ("에이전트", agent)] {
-            if let Some(text) = text.filter(|s| !s.trim().is_empty()) {
-                result.push((role.to_owned(), text));
+        let (user, agent, user_offsets, agent_offsets) = row.map_err(|e| e.to_string())?;
+        let user = user.unwrap_or_default();
+        let agent = agent.unwrap_or_default();
+        match (
+            indexed_messages("사용자", &user, user_offsets.as_deref().unwrap_or(b"[]")),
+            indexed_messages(
+                "에이전트",
+                &agent,
+                agent_offsets.as_deref().unwrap_or(b"[]"),
+            ),
+        ) {
+            (Some(mut a), Some(b)) if !a.iter().any(|x| b.iter().any(|y| x.0 == y.0)) => {
+                a.extend(b);
+                a.sort_by_key(|entry| entry.0);
+                result.extend(a.into_iter().map(|(_, role, text)| (role, text)));
+            }
+            _ => {
+                for (role, text) in [
+                    ("사용자 · 순서 미확인", user),
+                    ("에이전트 · 순서 미확인", agent),
+                ] {
+                    if !text.trim().is_empty() {
+                        result.push((role.to_owned(), text));
+                    }
+                }
             }
         }
     }
@@ -132,13 +174,14 @@ mod tests {
         fs::create_dir_all(root.join("cache")).unwrap();
         fs::write(root.join("cache/conversation_metadata.json"), r#"{"conversations":{"abc":{"summary":{"Title":"Hello"},"last_modified_time":"2026-01-01"}}}"#).unwrap();
         let db = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
-        db.execute_batch("CREATE TABLE conversations_fts(conversation_id TEXT, chunk_index INTEGER, user_body TEXT, agent_body TEXT); INSERT INTO conversations_fts VALUES ('abc', 1, 'second', ''); INSERT INTO conversations_fts VALUES ('abc', 0, 'first', 'reply');").unwrap();
+        db.execute_batch("CREATE TABLE conversations_fts(conversation_id TEXT, chunk_index INTEGER, user_body TEXT, agent_body TEXT, user_step_byte_offsets BLOB, agent_step_byte_offsets BLOB); INSERT INTO conversations_fts VALUES ('abc', 1, 'second', '', CAST('[[3,0]]' AS BLOB), CAST('[]' AS BLOB)); INSERT INTO conversations_fts VALUES ('abc', 0, 'firstlast', 'reply', CAST('[[0,0],[2,5]]' AS BLOB), CAST('[[1,0]]' AS BLOB));").unwrap();
         assert_eq!(conversations(&root).unwrap()[0].title, "Hello");
         assert_eq!(
             transcript(&root, "abc").unwrap(),
             vec![
                 ("사용자".into(), "first".into()),
                 ("에이전트".into(), "reply".into()),
+                ("사용자".into(), "last".into()),
                 ("사용자".into(), "second".into())
             ]
         );
