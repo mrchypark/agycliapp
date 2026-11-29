@@ -1,0 +1,17 @@
+[package]
+name = "antigravity-viewer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ely-core = { git = "https://github.com/ELY-Open-Source/Ely-GPUI-Components", rev = "23d594387640589e6a528729ac04044b2bc2403b", features = ["runtime_shaders"] }
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["font-kit"] }
+serde_json = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+dirs = "6"
+sysinfo = "0.37"
+
+[profile.dev]
+debug = 0
+incremental = false
