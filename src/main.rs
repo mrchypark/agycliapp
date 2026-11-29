@@ -3,7 +3,7 @@ mod data;
 use ely_core::{
     buttons::Button,
     data_display::{Badge, Tone},
-    forms::{Input, PathInput, TextInput},
+    forms::{Input, InputEvent, PathInput, TextInput},
     primitives::FocusScope,
     theme::{Mode, Theme},
 };
@@ -11,9 +11,9 @@ use gpui::{
     App, Bounds, Context, Entity, FocusHandle, ScrollHandle, Window, WindowBounds, WindowOptions,
     div, prelude::*, px, rgb, size,
 };
-use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
+use std::{collections::HashSet, path::PathBuf};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -37,6 +37,8 @@ struct Viewer {
     focus: FocusHandle,
     query: Entity<TextInput>,
     filter: String,
+    search_matches: HashSet<String>,
+    search_error: Option<String>,
     workspace: Entity<TextInput>,
     prompt: Entity<TextInput>,
     command: Option<acp::Handle>,
@@ -50,6 +52,19 @@ struct Viewer {
     resume_id: Option<String>,
 }
 impl Viewer {
+    fn search(&mut self, query: String) {
+        self.filter = query.trim().to_owned();
+        match data::search_conversations(&self.root, &self.filter) {
+            Ok(matches) => {
+                self.search_matches = matches;
+                self.search_error = None;
+            }
+            Err(e) => {
+                self.search_matches.clear();
+                self.search_error = Some(format!("대화 내용 검색 실패: {e}"));
+            }
+        }
+    }
     fn prepare_live(&mut self, resume_id: Option<String>) {
         if let Some(tx) = self.command.take() {
             let _ = tx.send(acp::Command::Shutdown);
@@ -79,8 +94,10 @@ impl Viewer {
             status: String::new(),
             error: None,
             focus: cx.focus_handle(),
-            query: cx.new(|cx| TextInput::new(window, cx).placeholder("세션 제목 검색")),
+            query: cx.new(|cx| TextInput::new(window, cx).placeholder("제목 또는 대화 내용 검색")),
             filter: String::new(),
+            search_matches: HashSet::new(),
+            search_error: None,
             workspace: cx
                 .new(|cx| TextInput::new(window, cx).placeholder("작업 폴더를 선택하세요")),
             prompt: cx.new(|cx| {
@@ -99,6 +116,14 @@ impl Viewer {
             resume_id: None,
         };
         v.refresh();
+        cx.subscribe(&v.query, |v, input, event: &InputEvent, cx| {
+            if *event == InputEvent::Submit {
+                let query = input.read(cx).text().to_owned();
+                v.search(query);
+                cx.notify();
+            }
+        })
+        .detach();
         cx.spawn(async move |viewer, cx| {
             loop {
                 cx.background_executor()
@@ -166,6 +191,17 @@ impl Viewer {
                     self.permission = None;
                     self.live_status = format!("완료: {reason}");
                 }
+                acp::Event::Closed => {
+                    self.busy = false;
+                    self.ready = false;
+                    self.permission = None;
+                    self.command.take();
+                    self.live_status = "세션이 종료됐습니다. 기록은 유지됩니다.".into();
+                }
+                acp::Event::CloseUnsupported => {
+                    self.busy = false;
+                    self.live_status = "이 CLI는 세션 종료를 지원하지 않습니다.".into();
+                }
                 acp::Event::Error(error) => {
                     self.busy = false;
                     self.ready = false;
@@ -212,6 +248,9 @@ impl Viewer {
         if self.tab == Tab::Conversations {
             self.load();
         }
+        if !self.filter.is_empty() {
+            self.search(self.filter.clone());
+        }
     }
     fn load(&mut self) {
         let value = match self.tab {
@@ -244,8 +283,13 @@ impl Render for Viewer {
         let send = entity.clone();
         let cancel = entity.clone();
         let toggle_logs = entity.clone();
+        let close_session = entity.clone();
         let search_logs = entity.clone();
         let filter = self.filter.to_lowercase();
+        let no_results = !filter.is_empty()
+            && !self.conversations.iter().any(|c| {
+                c.title.to_lowercase().contains(&filter) || self.search_matches.contains(&c.id)
+            });
         let log_filter = self.log_filter.to_lowercase();
         let title = if self.tab == Tab::Live {
             if self.resume_id.is_some() {
@@ -306,6 +350,28 @@ impl Render for Viewer {
                             }),
                     ),
             )
+            .when(self.tab == Tab::Live && self.ready, |d| {
+                d.child(
+                    div().px_5().pb_2().flex().justify_end().child(
+                        Button::new("close-session", "세션 종료")
+                            .disabled(self.busy)
+                            .on_click(move |_, _, cx| {
+                                close_session.update(cx, |v, cx| {
+                                    if let Some(tx) = &v.command {
+                                        if tx.send(acp::Command::Close).is_ok() {
+                                            v.busy = true;
+                                            v.live_status = "세션 종료 중".into();
+                                        } else {
+                                            v.live_status = "CLI 연결이 종료되었습니다".into();
+                                            v.ready = false;
+                                        }
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                    ),
+                )
+            })
             .child(
                 div()
                     .px_3()
@@ -315,11 +381,32 @@ impl Render for Viewer {
                     .child(div().flex_1().min_w_0().child(Input::new(&self.query)))
                     .child(Button::new("search", "검색").on_click(move |_, _, cx| {
                         search.update(cx, |v, cx| {
-                            v.filter = v.query.read(cx).text().to_owned();
+                            let query = v.query.read(cx).text().to_owned();
+                            v.search(query);
                             cx.notify();
                         });
                     })),
             )
+            .when_some(self.search_error.clone(), |d, error| {
+                d.child(
+                    div()
+                        .px_3()
+                        .pb_2()
+                        .text_xs()
+                        .text_color(rgb(0xffa49a))
+                        .child(error),
+                )
+            })
+            .when(!self.filter.is_empty(), |d| {
+                d.child(
+                    div()
+                        .px_3()
+                        .pb_2()
+                        .text_xs()
+                        .text_color(rgb(0x929a96))
+                        .child("대화 내용은 검색 인덱스에 있는 범위에서 찾습니다."),
+                )
+            })
             .when(self.command.is_some() && self.tab != Tab::Live, |d| {
                 d.child(div().px_3().pb_3().child(
                     Button::new("return-live", "열린 대화로 돌아가기").on_click(move |_, _, cx| {
@@ -343,11 +430,24 @@ impl Render for Viewer {
                     .id("session-list")
                     .flex_1()
                     .overflow_y_scroll()
+                    .when(no_results, |d| {
+                        d.child(
+                            div()
+                                .px_4()
+                                .py_2()
+                                .text_sm()
+                                .text_color(rgb(0x929a96))
+                                .child("검색 결과가 없습니다."),
+                        )
+                    })
                     .children(
                         self.conversations
                             .iter()
                             .enumerate()
-                            .filter(|(_, c)| c.title.to_lowercase().contains(&filter))
+                            .filter(|(_, c)| {
+                                c.title.to_lowercase().contains(&filter)
+                                    || self.search_matches.contains(&c.id)
+                            })
                             .map(|(i, c)| {
                                 let entity = entity.clone();
                                 div()

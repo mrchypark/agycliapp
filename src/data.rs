@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -99,6 +100,24 @@ pub fn conversations(root: &Path) -> Result<Vec<Conversation>, String> {
     }
     items.sort_by(|a, b| b.modified.cmp(&a.modified));
     Ok(items)
+}
+
+pub fn search_conversations(root: &Path, query: &str) -> Result<HashSet<String>, String> {
+    if query.trim().is_empty() {
+        return Ok(HashSet::new());
+    }
+    let connection = rusqlite::Connection::open_with_flags(
+        root.join("conversation_summaries.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut stmt = connection.prepare("SELECT DISTINCT conversation_id FROM conversations_fts WHERE conversations_fts MATCH ?1").map_err(|e| e.to_string())?;
+    let phrase = format!("\"{}\"*", query.trim().replace('"', "\"\""));
+    let rows = stmt
+        .query_map([phrase], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<HashSet<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 pub fn logs(root: &Path) -> Result<Vec<PathBuf>, String> {
@@ -216,6 +235,19 @@ mod tests {
         assert!(conversations(p).is_err());
         assert!(logs(p).is_err());
         assert!(transcript(p, "x").is_err());
+    }
+    #[test]
+    fn search_matches_indexed_content_and_handles_quotes() {
+        let root = std::env::temp_dir().join(format!("agy-viewer-search-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let db = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+        db.execute_batch("CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, user_body, agent_body); INSERT INTO conversations_fts VALUES ('one', 'hello zebra', '한글 검색'); INSERT INTO conversations_fts VALUES ('two', 'different text', 'answer');").unwrap();
+        assert!(search_conversations(&root, "zeb").unwrap().contains("one"));
+        assert!(search_conversations(&root, "한글").unwrap().contains("one"));
+        assert!(search_conversations(&root, "\"quoted\"").is_ok());
+        assert!(search_conversations(&root, "missing").unwrap().is_empty());
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn reads_indexed_conversation_in_chunk_order() {

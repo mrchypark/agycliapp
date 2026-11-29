@@ -18,6 +18,7 @@ pub enum Command {
         option_id: String,
     },
     Cancel,
+    Close,
     Shutdown,
 }
 
@@ -32,6 +33,8 @@ pub enum Event {
         options: Vec<(String, String)>,
     },
     Finished(String),
+    Closed,
+    CloseUnsupported,
     Error(String),
 }
 
@@ -131,6 +134,8 @@ fn start_child(
             let mut permission: Option<(Value, Vec<String>)> = None;
             let startup_deadline = Instant::now() + Duration::from_secs(30);
             let mut cancel_deadline: Option<Instant> = None;
+            let mut close_supported = false;
+            let mut close_id: Option<u64> = None;
             loop {
                 if !ready && Instant::now() >= startup_deadline {
                     return Err("CLI 대화를 여는 데 시간이 초과되었습니다".into());
@@ -198,6 +203,23 @@ fn start_child(
                                         Some(Instant::now() + Duration::from_secs(10));
                                 }
                             }
+                        }
+                        Ok(Command::Close) if ready && prompt_id.is_none() => {
+                            if !close_supported {
+                                let _ = events.send(Event::CloseUnsupported);
+                            } else if let Some(id) = &session {
+                                let request = next_id;
+                                next_id += 1;
+                                close_id = Some(request);
+                                send(
+                                    &mut input,
+                                    json!({"jsonrpc":"2.0","id":request,"method":"session/close","params":{"sessionId":id}}),
+                                )?;
+                                cancel_deadline = Some(Instant::now() + Duration::from_secs(10));
+                            }
+                        }
+                        Ok(Command::Close) => {
+                            let _ = events.send(Event::CloseUnsupported);
                         }
                         Ok(Command::Prompt(_)) => {
                             let _ = events.send(Event::Error("대화가 준비되지 않았습니다".into()));
@@ -287,6 +309,13 @@ fn start_child(
                 }
                 let id = message.get("id").and_then(Value::as_u64);
                 if let Some(error) = message.get("error") {
+                    if close_id.is_some()
+                        && id == close_id
+                        && error["code"].as_i64() == Some(-32002)
+                    {
+                        let _ = events.send(Event::Closed);
+                        return Ok(());
+                    }
                     return Err(format!(
                         "CLI 요청 실패: {}",
                         error["message"].as_str().unwrap_or("알 수 없는 오류")
@@ -294,6 +323,10 @@ fn start_child(
                 }
                 match id {
                     Some(1) => {
+                        close_supported =
+                            message["result"]["agentCapabilities"]["sessionCapabilities"]
+                                .get("close")
+                                .is_some_and(|value| !value.is_null());
                         if session.is_some()
                             && message["result"]["agentCapabilities"]["loadSession"] != true
                         {
@@ -331,6 +364,10 @@ fn start_child(
                             .unwrap_or("완료")
                             .to_owned();
                         let _ = events.send(Event::Finished(reason));
+                    }
+                    Some(id) if close_id == Some(id) => {
+                        let _ = events.send(Event::Closed);
+                        return Ok(());
                     }
                     _ => {}
                 }
@@ -481,5 +518,64 @@ read -r line
             .status()
             .unwrap();
         assert!(!alive.success());
+    }
+
+    #[test]
+    fn closes_supported_session_after_server_acknowledges() {
+        let script = r#"
+read -r line
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"sessionCapabilities":{"close":{}}}}}'
+read -r line
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"test-session"}}'
+read -r line
+case "$line" in *'"method":"session/close"'*'"sessionId":"test-session"'*) ;; *) exit 3;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{}}'
+"#;
+        let child = Process::new("/bin/sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (commands, events) = start_child(child, PathBuf::from("/tmp"), None).unwrap();
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Ready
+        ));
+        commands.send(Command::Close).unwrap();
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Closed
+        ));
+    }
+
+    #[test]
+    fn does_not_close_without_advertised_capability() {
+        let script = r#"
+read -r line
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{}}}'
+read -r line
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"test-session"}}'
+read -r line
+exit 3
+"#;
+        let child = Process::new("/bin/sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (commands, events) = start_child(child, PathBuf::from("/tmp"), None).unwrap();
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Ready
+        ));
+        commands.send(Command::Close).unwrap();
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::CloseUnsupported
+        ));
     }
 }
