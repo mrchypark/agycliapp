@@ -1,9 +1,12 @@
 mod acp;
 mod data;
+mod delete;
+mod session_list;
 use ely_core::{
     buttons::Button,
     data_display::{Badge, Tone},
     forms::{Input, InputEvent, PathInput, TextInput},
+    overlays::ConfirmDialog,
     primitives::FocusScope,
     theme::{Mode, Theme},
 };
@@ -20,9 +23,24 @@ enum Tab {
     Conversations,
     Live,
 }
+#[derive(Clone)]
+struct DeleteCandidate {
+    id: String,
+    title: String,
+    cli: PathBuf,
+}
 struct Viewer {
     root: PathBuf,
     conversations: Vec<data::Conversation>,
+    list_handle: Option<session_list::Handle>,
+    list_events: Option<Receiver<Result<Vec<data::Conversation>, String>>>,
+    list_source: String,
+    delete_handle: Option<delete::Handle>,
+    delete_events: Option<Receiver<Result<delete::CommandReport, delete::DeleteError>>>,
+    delete_pending: Option<(DeleteCandidate, bool)>,
+    delete_prompt: Option<DeleteCandidate>,
+    delete_verify: Option<String>,
+    delete_notice: Option<String>,
     logs: Vec<PathBuf>,
     show_logs: bool,
     selected_log: Option<usize>,
@@ -32,6 +50,10 @@ struct Viewer {
     tab: Tab,
     selected: usize,
     content: Vec<(String, String)>,
+    history_handle: Option<acp::Handle>,
+    history_events: Option<Receiver<acp::Event>>,
+    history_buffer: Vec<(String, String)>,
+    history_source: String,
     status: String,
     error: Option<String>,
     focus: FocusHandle,
@@ -52,6 +74,51 @@ struct Viewer {
     resume_id: Option<String>,
 }
 impl Viewer {
+    fn preview_delete(&mut self) {
+        if self.command.is_some() || self.busy || self.delete_handle.is_some() {
+            return;
+        }
+        let Some(item) = self.conversations.get(self.selected).cloned() else {
+            return;
+        };
+        self.history_events = None;
+        self.history_handle.take();
+        let cli = match delete::locate_cli() {
+            Ok(cli) => cli,
+            Err(e) => {
+                self.delete_notice = Some(format!("삭제 확인 실패: {e}"));
+                return;
+            }
+        };
+        let candidate = DeleteCandidate {
+            id: item.id,
+            title: item.title,
+            cli,
+        };
+        match delete::start_preview(&candidate.cli, &candidate.id) {
+            Ok((handle, events)) => {
+                self.delete_handle = Some(handle);
+                self.delete_events = Some(events);
+                self.delete_pending = Some((candidate, false));
+                self.delete_notice = Some("삭제 대상을 확인하는 중입니다.".into());
+            }
+            Err(e) => self.delete_notice = Some(format!("삭제 확인 실패: {e}")),
+        }
+    }
+    fn execute_delete(&mut self, candidate: DeleteCandidate) {
+        if self.command.is_some() || self.busy || self.delete_handle.is_some() {
+            return;
+        }
+        match delete::start_delete(&candidate.cli, &candidate.id, true) {
+            Ok((handle, events)) => {
+                self.delete_handle = Some(handle);
+                self.delete_events = Some(events);
+                self.delete_pending = Some((candidate, true));
+                self.delete_notice = Some("세션을 삭제하는 중입니다.".into());
+            }
+            Err(e) => self.delete_notice = Some(format!("삭제 실패: {e}")),
+        }
+    }
     fn search(&mut self, query: String) {
         self.filter = query.trim().to_owned();
         match data::search_conversations(&self.root, &self.filter) {
@@ -66,6 +133,9 @@ impl Viewer {
         }
     }
     fn prepare_live(&mut self, resume_id: Option<String>) {
+        self.history_events = None;
+        self.history_handle.take();
+        self.history_buffer.clear();
         if let Some(tx) = self.command.take() {
             let _ = tx.send(acp::Command::Shutdown);
         }
@@ -82,6 +152,15 @@ impl Viewer {
         let mut v = Self {
             root: data::root(),
             conversations: vec![],
+            list_handle: None,
+            list_events: None,
+            list_source: "세션 목록 불러오는 중".into(),
+            delete_handle: None,
+            delete_events: None,
+            delete_pending: None,
+            delete_prompt: None,
+            delete_verify: None,
+            delete_notice: None,
             logs: vec![],
             show_logs: false,
             selected_log: None,
@@ -91,6 +170,10 @@ impl Viewer {
             tab: Tab::Conversations,
             selected: 0,
             content: vec![],
+            history_handle: None,
+            history_events: None,
+            history_buffer: vec![],
+            history_source: String::new(),
             status: String::new(),
             error: None,
             focus: cx.focus_handle(),
@@ -146,6 +229,111 @@ impl Viewer {
     }
     fn poll(&mut self) -> bool {
         let mut changed = false;
+        if let Some(result) = self
+            .delete_events
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
+            changed = true;
+            self.delete_events = None;
+            self.delete_handle.take();
+            if let Some((candidate, executing)) = self.delete_pending.take() {
+                match result {
+                    Ok(report) if !executing && delete::preview_matches(&report, &candidate.id) => {
+                        self.delete_prompt = Some(candidate);
+                        self.delete_notice = None;
+                    }
+                    Ok(_) if !executing => {
+                        self.delete_notice =
+                            Some("삭제 대상이 정확히 한 건인지 확인하지 못했습니다.".into())
+                    }
+                    Ok(_) => {
+                        self.delete_verify = Some(candidate.id);
+                        self.delete_notice = Some("삭제 후 세션 목록을 확인하는 중입니다.".into());
+                        self.refresh();
+                    }
+                    Err(e) => self.delete_notice = Some(format!("세션 삭제 실패: {e}")),
+                }
+            }
+        }
+        if let Some(result) = self.list_events.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            changed = true;
+            self.list_events = None;
+            self.list_handle.take();
+            let selected_id = self.conversations.get(self.selected).map(|c| c.id.clone());
+            match result {
+                Ok(items) => {
+                    if let Some(id) = self.delete_verify.take() {
+                        self.delete_notice =
+                            Some(if items.iter().any(|c| c.id.eq_ignore_ascii_case(&id)) {
+                                "삭제 명령은 완료됐지만 세션이 여전히 목록에 있습니다.".into()
+                            } else {
+                                "세션을 삭제했습니다.".into()
+                            });
+                    }
+                    self.conversations = items;
+                    self.list_source = "CLI 세션 목록".into();
+                }
+                Err(e) => {
+                    if self.delete_verify.take().is_some() {
+                        self.delete_notice =
+                            Some("삭제 명령은 완료됐지만 CLI 목록을 확인하지 못했습니다.".into());
+                    }
+                    self.list_source = format!("CLI 목록 실패: {e}. 로컬 목록을 표시합니다.");
+                    match data::conversations(&self.root) {
+                        Ok(items) => self.conversations = items,
+                        Err(error) => {
+                            self.conversations.clear();
+                            self.error = Some(error);
+                        }
+                    }
+                }
+            }
+            self.selected = selected_id
+                .and_then(|id| self.conversations.iter().position(|c| c.id == id))
+                .unwrap_or(0);
+            if self.tab == Tab::Conversations {
+                self.load();
+            }
+        }
+        while let Some(event) = self
+            .history_events
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
+            changed = true;
+            let is_user = matches!(&event, acp::Event::UserText(_));
+            match event {
+                acp::Event::UserText(text) | acp::Event::Text(text) => {
+                    let role = if is_user { "사용자" } else { "에이전트" };
+                    if let Some((_, last)) =
+                        self.history_buffer.last_mut().filter(|(r, _)| r == role)
+                    {
+                        last.push_str(&text);
+                    } else {
+                        self.history_buffer.push((role.into(), text));
+                    }
+                }
+                acp::Event::Tool(text) => self.history_buffer.push(("작업".into(), text)),
+                acp::Event::Ready => {
+                    self.content = std::mem::take(&mut self.history_buffer);
+                    if self.content.is_empty() {
+                        self.content
+                            .push(("안내".into(), "이 세션에 표시할 대화가 없습니다.".into()));
+                    }
+                    self.history_source = "CLI에서 불러온 대화 기록".into();
+                    self.history_events = None;
+                    self.history_handle.take();
+                }
+                acp::Event::Error(_) | acp::Event::Permission { .. } => {
+                    self.history_events = None;
+                    self.history_handle.take();
+                    self.load_indexed_history();
+                    self.history_source = "CLI에서 기록을 불러오지 못해 검색 인덱스를 표시합니다. 일부 내용이 없을 수 있습니다.".into();
+                }
+                _ => {}
+            }
+        }
         let follow = self.live_scroll.max_offset().y + self.live_scroll.offset().y <= px(30.0);
         while let Some(event) = self.events.as_ref().and_then(|rx| rx.try_recv().ok()) {
             changed = true;
@@ -216,13 +404,32 @@ impl Viewer {
         changed
     }
     fn refresh(&mut self) {
-        let selected_id = self.conversations.get(self.selected).map(|c| c.id.clone());
         self.error = None;
-        match data::conversations(&self.root) {
-            Ok(v) => self.conversations = v,
+        self.list_events = None;
+        self.list_handle.take();
+        match session_list::start() {
+            Ok((handle, events)) => {
+                self.list_handle = Some(handle);
+                self.list_events = Some(events);
+                self.list_source = "세션 목록 불러오는 중".into();
+            }
             Err(e) => {
-                self.conversations.clear();
-                self.error = Some(e);
+                if self.delete_verify.take().is_some() {
+                    self.delete_notice =
+                        Some("삭제 명령은 완료됐지만 CLI 목록을 확인하지 못했습니다.".into());
+                }
+                self.list_source = format!("CLI 목록 실패: {e}. 로컬 목록을 표시합니다.");
+                match data::conversations(&self.root) {
+                    Ok(items) => self.conversations = items,
+                    Err(error) => {
+                        self.conversations.clear();
+                        self.error = Some(error);
+                    }
+                }
+                self.selected = 0;
+                if self.tab == Tab::Conversations {
+                    self.load();
+                }
             }
         }
         match data::logs(&self.root) {
@@ -242,24 +449,42 @@ impl Viewer {
             "CLI 프로세스 감지 안 됨"
         }
         .into();
-        self.selected = selected_id
-            .and_then(|id| self.conversations.iter().position(|c| c.id == id))
-            .unwrap_or(0);
-        if self.tab == Tab::Conversations {
-            self.load();
-        }
         if !self.filter.is_empty() {
             self.search(self.filter.clone());
         }
     }
     fn load(&mut self) {
-        let value = match self.tab {
-            Tab::Conversations => self
-                .conversations
-                .get(self.selected)
-                .map(|v| data::transcript(&self.root, &v.id)),
-            Tab::Live => None,
-        };
+        self.history_events = None;
+        self.history_handle.take();
+        self.history_buffer.clear();
+        let item = self.conversations.get(self.selected).cloned();
+        if self.tab == Tab::Conversations {
+            if let Some(item) = item {
+                if let Some(path) = item.workspace.filter(|p| p.is_absolute() && p.is_dir()) {
+                    match acp::start(path, Some(item.id)) {
+                        Ok((handle, events)) => {
+                            self.history_handle = Some(handle);
+                            self.history_events = Some(events);
+                            self.content = vec![(
+                                "안내".into(),
+                                "CLI에서 대화 기록을 불러오는 중입니다.".into(),
+                            )];
+                            self.history_source = "대화 기록 불러오는 중".into();
+                            return;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        self.load_indexed_history();
+        self.history_source = "검색 인덱스를 표시합니다. 일부 내용이 없을 수 있습니다.".into();
+    }
+    fn load_indexed_history(&mut self) {
+        let value = self
+            .conversations
+            .get(self.selected)
+            .map(|v| data::transcript(&self.root, &v.id));
         self.content = match value {
             Some(Ok(v)) if v.is_empty() => vec![(
                 "안내".into(),
@@ -279,6 +504,9 @@ impl Render for Viewer {
         let new_session = entity.clone();
         let return_session = entity.clone();
         let resume = entity.clone();
+        let delete_selected = entity.clone();
+        let close_delete_dialog = entity.clone();
+        let confirm_delete = entity.clone();
         let start = entity.clone();
         let send = entity.clone();
         let cancel = entity.clone();
@@ -291,6 +519,8 @@ impl Render for Viewer {
                 c.title.to_lowercase().contains(&filter) || self.search_matches.contains(&c.id)
             });
         let log_filter = self.log_filter.to_lowercase();
+        let operation_locked =
+            self.busy || self.delete_handle.is_some() || self.delete_verify.is_some();
         let title = if self.tab == Tab::Live {
             if self.resume_id.is_some() {
                 "대화 이어가기".to_owned()
@@ -341,7 +571,7 @@ impl Render for Viewer {
                     )
                     .child(
                         Button::new("new-session", "+ 새 대화")
-                            .disabled(self.busy)
+                            .disabled(operation_locked)
                             .on_click(move |_, _, cx| {
                                 new_session.update(cx, |v, cx| {
                                     v.prepare_live(None);
@@ -423,7 +653,7 @@ impl Render for Viewer {
                     .pb_2()
                     .text_xs()
                     .text_color(rgb(0x929a96))
-                    .child("대화 기록"),
+                    .child(self.list_source.clone()),
             )
             .child(
                 div()
@@ -461,12 +691,15 @@ impl Render for Viewer {
                                         self.tab == Tab::Conversations && self.selected == i,
                                         |d| d.bg(rgb(0x343d39)),
                                     )
-                                    .when(!self.busy, |d| d.cursor_pointer())
+                                    .when(!operation_locked, |d| d.cursor_pointer())
                                     .text_sm()
                                     .child(c.title.clone())
                                     .on_click(move |_, _, cx| {
                                         entity.update(cx, |v, cx| {
-                                            if !v.busy {
+                                            if !v.busy
+                                                && v.delete_handle.is_none()
+                                                && v.delete_verify.is_none()
+                                            {
                                                 v.tab = Tab::Conversations;
                                                 v.selected = i;
                                                 v.load();
@@ -480,7 +713,7 @@ impl Render for Viewer {
             .child(
                 div().p_3().border_t_1().border_color(rgb(0x353a38)).child(
                     Button::new("refresh", "목록 새로고침")
-                        .disabled(self.busy)
+                        .disabled(operation_locked)
                         .on_click(move |_, _, cx| {
                             refresh.update(cx, |v, cx| {
                                 v.refresh();
@@ -526,7 +759,7 @@ impl Render for Viewer {
                         |d| {
                             d.child(
                                 Button::new("resume", "이어서 대화")
-                                    .disabled(self.busy)
+                                    .disabled(operation_locked)
                                     .on_click(move |_, _, cx| {
                                         resume.update(cx, |v, cx| {
                                             let item = v.conversations.get(v.selected).cloned();
@@ -538,6 +771,22 @@ impl Render for Viewer {
                                             v.workspace
                                                 .update(cx, |input, cx| input.set_text(path, cx));
                                             v.prepare_live(id);
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                        },
+                    )
+                    .when(
+                        self.tab == Tab::Conversations
+                            && self.conversations.get(self.selected).is_some(),
+                        |d| {
+                            d.child(
+                                Button::new("delete-session", "삭제")
+                                    .disabled(operation_locked || self.command.is_some())
+                                    .on_click(move |_, _, cx| {
+                                        delete_selected.update(cx, |v, cx| {
+                                            v.preview_delete();
                                             cx.notify();
                                         });
                                     }),
@@ -563,7 +812,7 @@ impl Render for Viewer {
                         )
                         .child(
                             Button::new("open", "대화 열기")
-                                .disabled(self.busy)
+                                .disabled(operation_locked)
                                 .on_click(move |_, _, cx| {
                                     start.update(cx, |v, cx| {
                                         let path =
@@ -603,7 +852,7 @@ impl Render for Viewer {
                         .py_2()
                         .text_xs()
                         .text_color(rgb(0x929a96))
-                        .child("검색 인덱스에서 불러온 내용입니다. 일부 내용이 없을 수 있습니다."),
+                        .child(self.history_source.clone()),
                 )
             })
             .child(
@@ -771,6 +1020,9 @@ impl Render for Viewer {
                         .text_color(rgb(0xffa49a))
                         .child(e),
                 )
+            })
+            .when_some(self.delete_notice.clone(), |d, text| {
+                d.child(div().px_4().py_2().text_sm().child(text))
             })
             .when_some(permission, |d, (request_id, title, options)| {
                 d.child(
@@ -969,6 +1221,33 @@ impl Render for Viewer {
             .child(sidebar)
             .child(chat)
             .child(status)
+            .when_some(self.delete_prompt.clone(), |root, candidate| {
+                let message = format!(
+                    "‘{}’ 세션을 삭제합니다. 복구할 수 없습니다.\n\n세션 ID: {}",
+                    candidate.title, candidate.id
+                );
+                root.child(
+                    ConfirmDialog::new(
+                        "delete-confirm",
+                        "세션을 삭제할까요?",
+                        message,
+                        move |_, cx| {
+                            close_delete_dialog.update(cx, |v, cx| {
+                                v.delete_prompt = None;
+                                cx.notify();
+                            });
+                        },
+                    )
+                    .confirm("삭제")
+                    .destructive()
+                    .on_confirm(move |_, cx| {
+                        confirm_delete.update(cx, |v, cx| {
+                            v.execute_delete(candidate.clone());
+                            cx.notify();
+                        });
+                    }),
+                )
+            })
     }
 }
 fn main() {

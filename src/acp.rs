@@ -62,7 +62,7 @@ impl Drop for Handle {
     }
 }
 
-fn spawn_cli() -> Result<Child, String> {
+pub(crate) fn spawn_cli() -> Result<Child, String> {
     fn run(path: &std::ffi::OsStr) -> std::io::Result<Child> {
         Process::new(path)
             .args(["acp", "--disable-telemetry"])
