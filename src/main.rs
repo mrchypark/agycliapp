@@ -2,14 +2,15 @@ mod acp;
 mod activity;
 mod data;
 mod delete;
+mod favorites;
 mod session_list;
 use ely_core::{
-    buttons::Button,
+    buttons::{Button, ButtonVariant},
     data_display::{Badge, Tone},
     forms::{Input, InputEvent, PathInput, TextInput},
     overlays::ConfirmDialog,
     primitives::FocusScope,
-    theme::{Mode, Theme},
+    theme::{ControlSize, Mode, Theme},
 };
 use gpui::{
     App, Bounds, Context, Entity, FocusHandle, ScrollHandle, Window, WindowBounds, WindowOptions,
@@ -33,6 +34,10 @@ struct DeleteCandidate {
 struct Viewer {
     root: PathBuf,
     conversations: Vec<data::Conversation>,
+    favorites: HashSet<String>,
+    favorites_ready: bool,
+    favorites_only: bool,
+    favorites_error: Option<String>,
     list_handle: Option<session_list::Handle>,
     list_events: Option<Receiver<Result<Vec<data::Conversation>, String>>>,
     list_source: String,
@@ -78,6 +83,32 @@ struct Viewer {
     resume_id: Option<String>,
 }
 impl Viewer {
+    fn toggle_favorite(&mut self, id: &str) {
+        if !self.favorites_ready {
+            return;
+        }
+        let mut next = match favorites::load() {
+            Ok(items) => items,
+            Err(error) => {
+                self.favorites_error = Some(format!("즐겨찾기를 불러오지 못했습니다: {error}"));
+                return;
+            }
+        };
+        if self.favorites.contains(id) {
+            next.remove(id);
+        } else {
+            next.insert(id.to_owned());
+        }
+        match favorites::save(&next) {
+            Ok(()) => {
+                self.favorites = next;
+                self.favorites_error = None;
+            }
+            Err(error) => {
+                self.favorites_error = Some(format!("즐겨찾기를 저장하지 못했습니다: {error}"))
+            }
+        }
+    }
     fn preview_delete(&mut self) {
         if self.command.is_some() || self.busy || self.delete_handle.is_some() {
             return;
@@ -155,9 +186,21 @@ impl Viewer {
         self.tab = Tab::Live;
     }
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (favorites, favorites_ready, favorites_error) = match favorites::load() {
+            Ok(items) => (items, true, None),
+            Err(error) => (
+                HashSet::new(),
+                false,
+                Some(format!("즐겨찾기를 불러오지 못했습니다: {error}")),
+            ),
+        };
         let mut v = Self {
             root: data::root(),
             conversations: vec![],
+            favorites,
+            favorites_ready,
+            favorites_only: false,
+            favorites_error,
             list_handle: None,
             list_events: None,
             list_source: "세션 목록 불러오는 중".into(),
@@ -524,17 +567,15 @@ impl Render for Viewer {
         let toggle_logs = entity.clone();
         let close_session = entity.clone();
         let search_logs = entity.clone();
+        let toggle_favorites_filter = entity.clone();
         let filter = self.filter.to_lowercase();
-        let no_results = !filter.is_empty()
-            && !self.conversations.iter().any(|c| {
-                c.title.to_lowercase().contains(&filter) || self.search_matches.contains(&c.id)
-            });
         let log_filter = self.log_filter.to_lowercase();
         let operation_locked =
             self.busy || self.delete_handle.is_some() || self.delete_verify.is_some();
         let mut projects: Vec<(String, Vec<(usize, &data::Conversation)>)> = Vec::new();
         for (i, conversation) in self.conversations.iter().enumerate().filter(|(_, c)| {
-            c.title.to_lowercase().contains(&filter) || self.search_matches.contains(&c.id)
+            (!self.favorites_only || self.favorites.contains(&c.id))
+                && (c.title.to_lowercase().contains(&filter) || self.search_matches.contains(&c.id))
         }) {
             let project = conversation
                 .workspace
@@ -547,6 +588,7 @@ impl Render for Viewer {
                 projects.push((project, vec![(i, conversation)]));
             }
         }
+        let no_results = projects.is_empty() && (!filter.is_empty() || self.favorites_only);
         let title = if self.tab == Tab::Live {
             if self.resume_id.is_some() {
                 "대화 이어가기".to_owned()
@@ -663,6 +705,36 @@ impl Render for Viewer {
                         .child(error),
                 )
             })
+            .child(
+                div().px_3().pb_3().child(
+                    Button::new(
+                        "favorites-filter",
+                        if self.favorites_only {
+                            "모든 세션 보기"
+                        } else {
+                            "즐겨찾기만 보기"
+                        },
+                    )
+                    .size(ControlSize::Sm)
+                    .disabled(!self.favorites_ready)
+                    .on_click(move |_, _, cx| {
+                        toggle_favorites_filter.update(cx, |v, cx| {
+                            v.favorites_only = !v.favorites_only;
+                            cx.notify();
+                        });
+                    }),
+                ),
+            )
+            .when_some(self.favorites_error.clone(), |d, error| {
+                d.child(
+                    div()
+                        .px_3()
+                        .pb_2()
+                        .text_xs()
+                        .text_color(rgb(0xffa49a))
+                        .child(error),
+                )
+            })
             .when(!self.filter.is_empty(), |d| {
                 d.child(
                     div()
@@ -704,7 +776,11 @@ impl Render for Viewer {
                                 .py_2()
                                 .text_sm()
                                 .text_color(rgb(0x929a96))
-                                .child("검색 결과가 없습니다."),
+                                .child(if self.favorites_only && filter.is_empty() {
+                                    "즐겨찾기한 세션이 없습니다."
+                                } else {
+                                    "검색 결과가 없습니다."
+                                }),
                         )
                     })
                     .children(projects.into_iter().map(|(project, sessions)| {
@@ -722,33 +798,64 @@ impl Render for Viewer {
                             )
                             .children(sessions.into_iter().map(|(i, c)| {
                                 let entity = entity.clone();
+                                let favorite_entity = entity.clone();
+                                let id = c.id.clone();
+                                let favorited = self.favorites.contains(&c.id);
                                 div()
-                                    .id(("session", i))
                                     .mx_2()
                                     .my_1()
-                                    .px_3()
-                                    .py_2()
                                     .rounded_md()
+                                    .flex()
+                                    .items_center()
                                     .when(
                                         self.tab == Tab::Conversations && self.selected == i,
                                         |d| d.bg(rgb(0x343d39)),
                                     )
-                                    .when(!operation_locked, |d| d.cursor_pointer())
-                                    .text_sm()
-                                    .child(c.title.clone())
-                                    .on_click(move |_, _, cx| {
-                                        entity.update(cx, |v, cx| {
-                                            if !v.busy
-                                                && v.delete_handle.is_none()
-                                                && v.delete_verify.is_none()
-                                            {
-                                                v.tab = Tab::Conversations;
-                                                v.selected = i;
-                                                v.load();
-                                                cx.notify();
-                                            }
-                                        });
-                                    })
+                                    .child(
+                                        div()
+                                            .id(("session", i))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px_3()
+                                            .py_2()
+                                            .when(!operation_locked, |d| d.cursor_pointer())
+                                            .text_sm()
+                                            .child(c.title.clone())
+                                            .on_click(move |_, _, cx| {
+                                                entity.update(cx, |v, cx| {
+                                                    if !v.busy
+                                                        && v.delete_handle.is_none()
+                                                        && v.delete_verify.is_none()
+                                                    {
+                                                        v.tab = Tab::Conversations;
+                                                        v.selected = i;
+                                                        v.load();
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new(
+                                            ("favorite", i),
+                                            if favorited {
+                                                "★ 해제"
+                                            } else {
+                                                "☆ 추가"
+                                            },
+                                        )
+                                        .size(ControlSize::Sm)
+                                        .variant(ButtonVariant::Ghost)
+                                        .disabled(!self.favorites_ready)
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                favorite_entity.update(cx, |v, cx| {
+                                                    v.toggle_favorite(&id);
+                                                    cx.notify();
+                                                });
+                                            },
+                                        ),
+                                    )
                             }))
                     })),
             )
