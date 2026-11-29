@@ -9,8 +9,8 @@ use ely_core::{
     buttons::{Button, ButtonVariant},
     data_display::{Badge, Tone},
     forms::{Input, InputEvent, PathInput, TextInput},
-    overlays::ConfirmDialog,
-    primitives::FocusScope,
+    overlays::{ConfirmDialog, Popover},
+    primitives::{FocusScope, IconName},
     theme::{ControlSize, Mode, Theme},
 };
 use gpui::{
@@ -100,7 +100,6 @@ struct Viewer {
     events: Option<Receiver<acp::Event>>,
     live_content: Vec<(String, String)>,
     live_scroll: ScrollHandle,
-    show_turns: bool,
     live_status: String,
     ready: bool,
     busy: bool,
@@ -338,7 +337,6 @@ impl Viewer {
             events: None,
             live_content: vec![],
             live_scroll: ScrollHandle::new(),
-            show_turns: false,
             live_status: "새 대화를 시작하세요".into(),
             ready: false,
             busy: false,
@@ -668,7 +666,6 @@ impl Render for Viewer {
         let close_session = entity.clone();
         let search_logs = entity.clone();
         let toggle_favorites_filter = entity.clone();
-        let toggle_turns = entity.clone();
         let add_project = entity.clone();
         let filter = self.filter.to_lowercase();
         let log_filter = self.log_filter.to_lowercase();
@@ -719,6 +716,62 @@ impl Render for Viewer {
         let displayed_messages: Vec<_> =
             messages.iter().filter(|(role, _)| role != "작업").collect();
         let turns = turn_previews(messages);
+        let panel_turns = turns.clone();
+        let turn_target = entity.clone();
+        let turn_popover = Popover::with_opener(
+            "turn-navigation",
+            move |toggle| {
+                Button::new("turns-toggle", "")
+                    .icon(IconName::List)
+                    .name("대화 탐색")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ControlSize::Sm)
+                    .on_click(move |_, window, cx| toggle(window, cx))
+            },
+            move |close, _, _| {
+                div()
+                    .w(px(280.))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(format!("대화 턴 · {}개", panel_turns.len())),
+                    )
+                    .child(
+                        div()
+                            .id("turn-list")
+                            .max_h(px(360.))
+                            .overflow_y_scroll()
+                            .when(panel_turns.is_empty(), |d| {
+                                d.text_sm().child("이동할 사용자 메시지가 없습니다.")
+                            })
+                            .children(panel_turns.into_iter().enumerate().map(
+                                move |(number, (index, text))| {
+                                    let target = turn_target.clone();
+                                    let close = close.clone();
+                                    Button::new(
+                                        ("turn", index),
+                                        format!("{}  {}", number + 1, text),
+                                    )
+                                    .size(ControlSize::Sm)
+                                    .variant(ButtonVariant::Ghost)
+                                    .full_width()
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            target.update(cx, |v, cx| {
+                                                v.live_scroll.scroll_to_top_of_item(index);
+                                                cx.notify();
+                                            });
+                                            close(window, cx);
+                                        },
+                                    )
+                                },
+                            )),
+                    )
+            },
+        );
         let permission = self.permission.clone();
         let actions = if self.tab == Tab::Live {
             &self.live_activity
@@ -1285,6 +1338,55 @@ impl Render for Viewer {
                     .flex()
                     .child(
                         div()
+                            .w(px(36.))
+                            .flex_none()
+                            .h_full()
+                            .pt_3()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .child(turn_popover)
+                            .child(
+                                div()
+                                    .id("turn-markers")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .overflow_y_scroll()
+                                    .children(
+                                        turns.iter().step_by(turns.len().div_ceil(24).max(1)).map(
+                                            |(index, _)| {
+                                                let target = entity.clone();
+                                                let index = *index;
+                                                div()
+                                                    .id(("turn-marker", index))
+                                                    .w_full()
+                                                    .h(px(18.))
+                                                    .flex()
+                                                    .justify_center()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .child(
+                                                        div()
+                                                            .w(px(4.))
+                                                            .h(px(12.))
+                                                            .rounded_full()
+                                                            .bg(rgb(0x707b75)),
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        target.update(cx, |v, cx| {
+                                                            v.live_scroll
+                                                                .scroll_to_top_of_item(index);
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                            },
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
                             .id("chat-messages")
                             .flex_1()
                             .min_w_0()
@@ -1320,78 +1422,6 @@ impl Render for Viewer {
                                             .child(body.clone()),
                                     )
                             })),
-                    )
-                    .when(self.show_turns, |d| {
-                        d.child(
-                            div()
-                                .w(px(230.))
-                                .flex_none()
-                                .min_h_0()
-                                .border_l_1()
-                                .border_color(rgb(0x353a38))
-                                .flex()
-                                .flex_col()
-                                .p_3()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .child(format!("대화 턴 · {}개", turns.len())),
-                                )
-                                .child(
-                                    div()
-                                        .id("turn-list")
-                                        .flex_1()
-                                        .overflow_y_scroll()
-                                        .when(turns.is_empty(), |d| {
-                                            d.text_sm().child("이동할 사용자 메시지가 없습니다.")
-                                        })
-                                        .children(turns.iter().enumerate().map(
-                                            |(number, (index, text))| {
-                                                let target = entity.clone();
-                                                let index = *index;
-                                                Button::new(
-                                                    ("turn", index),
-                                                    format!("{}  {}", number + 1, text),
-                                                )
-                                                .size(ControlSize::Sm)
-                                                .variant(ButtonVariant::Ghost)
-                                                .full_width()
-                                                .on_click(move |_, _, cx| {
-                                                    target.update(cx, |v, cx| {
-                                                        v.live_scroll.scroll_to_top_of_item(index);
-                                                        cx.notify();
-                                                    });
-                                                })
-                                            },
-                                        )),
-                                ),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_none()
-                            .px_2()
-                            .py_3()
-                            .border_l_1()
-                            .border_color(rgb(0x353a38))
-                            .child(
-                                Button::new(
-                                    "turns-toggle",
-                                    if self.show_turns {
-                                        "닫기"
-                                    } else {
-                                        "대화 탐색"
-                                    },
-                                )
-                                .size(ControlSize::Sm)
-                                .on_click(move |_, _, cx| {
-                                    toggle_turns.update(cx, |v, cx| {
-                                        v.show_turns = !v.show_turns;
-                                        cx.notify();
-                                    });
-                                }),
-                            ),
                     ),
             )
             .when(self.tab == Tab::Live, |d| {
